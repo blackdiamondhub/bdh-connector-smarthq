@@ -1,0 +1,370 @@
+"""The alerts outbox (plan v16.3 §0.5.8, §4.1, §4.4, §4.6): cadence, the fence, spoken spend/restore,
+night and pop-ups."""
+import os
+import tempfile
+import unittest
+from collections import namedtuple
+
+from smarthq.connector import outbox as ob
+from smarthq.connector import texts
+from smarthq.connector.store import Store
+
+Ref = namedtuple("Ref", "key type name extends local_id binding_gen")
+
+
+class FakeHub:
+    def __init__(self):
+        self.refs = [Ref("laundry_left", "laundry/1", "BDL Left", "smarthq.laundry/1", "SA000001N", 3),
+                     Ref("laundry_right", "laundry/1", "BDL Right", "smarthq.laundry/1", "SA000002N", 1)]
+        self.settings = {"phone_alerts": ["done", "fault", "signin"], "announce": True, "speakers": ["sonos:1"],
+                         "show_on_screens": True, "message": "The laundry cycle on {machine} has completed.",
+                         "volume": 40}
+        self.q = (False, True)
+        self.phone_ok = True
+        self.not_sent = 0
+        self.phones, self.spoken, self.popups = [], [], []
+        self.mine_calls = 0
+
+    def mine(self):
+        self.mine_calls += 1
+        if self.refs is None:
+            raise OSError("hub busy")
+        return list(self.refs)
+
+    def setting(self, key, default):
+        return self.settings.get(key, default)
+
+    def quiet(self):
+        return self.q
+
+    def phone(self, title, message, key, priority):
+        self.phones.append((title, message, key, priority))
+        return self.phone_ok
+
+    def announce(self, text, speakers, volume):
+        if self.not_sent:
+            self.not_sent -= 1
+            raise ob.NotSent()
+        self.spoken.append((text, tuple(speakers), volume))
+        return {s: "played" for s in speakers}
+
+    def popup(self, **kw):
+        self.popups.append(kw)
+
+    def silent(self):
+        return "none"
+
+
+class Clock:
+    def __init__(self, t=1_766_350_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def fin(serial="SA000001N", gen=3, cid="c1", at=None):
+    return {"serial": serial, "gen": gen, "candidate_id": cid, "started_at": None, "finished_at": at,
+            "erd_time": "2026-12-21T21:16:17.000Z", "cycle": None}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.hub = FakeHub()
+        self.store = Store(os.path.join(tempfile.mkdtemp(), "s.json"))
+        self.gen = 0
+        self.current = {"fault": True, "signin": True}
+        self.box = ob.Outbox(self.store, self.hub, wall=self.clock, cred_gen=lambda: self.gen,
+                             signin_current=lambda r, o: self.current["signin"],
+                             fault_current=lambda s, f: self.current["fault"])
+
+    def tick_until(self, t, step=1):
+        while self.clock.t < t:
+            self.clock.t += step
+            self.box.tick()
+
+    def finish(self, **kw):
+        f = fin(at=self.clock.t, **kw)
+        return self.box.finish(f)
+
+
+class PhoneTests(Base):
+    def test_done_push_text_and_key(self):
+        self.finish()
+        self.box.tick()
+        (title, body, key, prio), = self.hub.phones
+        self.assertEqual(title, "Laundry done")
+        self.assertTrue(body.startswith("BDL Left finished at "))
+        self.assertEqual(key, "done:SA000001N:c1")
+        self.assertEqual(prio, "default")
+        self.box.tick()
+        self.assertEqual(len(self.hub.phones), 1, "sent once")
+        self.assertIn("done:SA000001N:c1", self.store.data["sent"])
+
+    def test_cadence_and_expiry(self):
+        self.hub.phone_ok = False
+        self.hub.settings["announce"] = False
+        start = self.clock.t
+        self.finish()
+        self.tick_until(start + 1900, step=5)
+        self.assertEqual(len(self.hub.phones), ob.PHONE_MAX)
+        self.assertEqual(self.store.data["outbox"], [], "expired after 30 min or 9 tries")
+
+    def test_cadence_steps(self):
+        self.hub.phone_ok = False
+        self.hub.settings["announce"] = False
+        start = self.clock.t
+        times = []
+        orig = self.hub.phone
+
+        def rec(*a):
+            times.append(round(self.clock.t - start))
+            return orig(*a)
+        self.hub.phone = rec
+        self.finish()
+        self.tick_until(start + 800, step=1)
+        self.assertEqual(times[:6], [1, 15, 60, 120, 420, 720])
+
+    def test_night_is_low_priority_and_unknown_counts_as_night(self):
+        for q in ((True, True), (None, False)):
+            self.hub.q = q
+            self.hub.phones.clear()
+            self.finish(cid="n" + str(q[0]))
+            self.box.tick()
+            self.assertEqual(self.hub.phones[-1][3], "low")
+
+    def test_unticked_types_are_not_queued(self):
+        self.hub.settings["phone_alerts"] = ["signin"]
+        self.hub.settings["announce"] = False
+        self.assertEqual(self.finish(), [])
+
+    def test_signin_is_phone_only(self):
+        self.box.signin("bad_credentials", "occ1", "mac")
+        self.box.tick()
+        (title, body, key, _), = self.hub.phones
+        self.assertEqual(title, texts.SIGNIN_TITLE)
+        self.assertEqual(key, "signin:bad_credentials:mac:occ1")
+        self.assertEqual(self.hub.spoken, [])
+        self.assertEqual(self.hub.popups, [])
+        self.assertEqual(self.hub.mine_calls, 0, "a sign-in push needs no fence on machines")
+
+    def test_signin_superseded_is_dropped(self):
+        self.box.signin("refused", "occ1", "mac", retry_at=self.clock.t + 900)
+        self.current["signin"] = False
+        self.box.tick()
+        self.assertEqual(self.hub.phones, [])
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_restart_keeps_pending_items(self):
+        self.hub.phone_ok = False
+        self.hub.settings["announce"] = False
+        self.finish()
+        self.box.tick()
+        again = Store(self.store.path)
+        self.assertEqual(len(again.data["outbox"]), 1)
+        self.assertEqual(again.data["outbox"][0]["attempts"], 1)
+
+    def test_same_event_is_queued_once(self):
+        self.finish()
+        self.finish()
+        self.assertEqual(len([i for i in self.store.data["outbox"] if i["delivery"] == "phone"]), 1)
+
+
+class FenceTests(Base):
+    def test_rebound_drops(self):
+        self.finish()
+        self.hub.refs[0] = self.hub.refs[0]._replace(binding_gen=4)
+        self.tick_until(self.clock.t + 70)
+        self.assertEqual(self.hub.phones, [])
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_listen_off_drops(self):
+        self.finish()
+        self.hub.refs = self.hub.refs[1:]
+        self.tick_until(self.clock.t + 70)
+        self.assertEqual(self.hub.phones, [])
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_hub_unreachable_holds(self):
+        self.hub.settings["announce"] = False
+        self.finish()
+        refs, self.hub.refs = self.hub.refs, None
+        self.box.tick()
+        self.assertEqual(self.hub.phones, [])
+        self.assertEqual(len(self.store.data["outbox"]), 1)
+        self.hub.refs = refs
+        self.tick_until(self.clock.t + 20)
+        self.assertEqual(len(self.hub.phones), 1)
+
+    def test_account_change_drops(self):
+        self.finish()
+        self.gen = 1
+        self.box.tick()
+        self.assertEqual(self.hub.phones, [])
+
+    def test_removed_machine_drops(self):
+        self.finish()
+        self.store.commit(lambda d: d["removed"].append("SA000001N"))
+        self.box.tick()
+        self.assertEqual(self.hub.phones, [])
+
+    def test_cleared_fault_drops(self):
+        self.box.fault({"serial": "SA000001N", "gen": 3, "fault_id": "f1", "code": "drain_timeout",
+                        "at": self.clock.t})
+        self.current["fault"] = False
+        self.box.tick()
+        self.assertEqual(self.hub.phones, [])
+        self.assertEqual(self.hub.spoken, [])
+
+    def test_hub_name_is_used(self):
+        self.hub.refs[0] = self.hub.refs[0]._replace(name="Laundry room")
+        self.finish()
+        self.box.tick()
+        self.assertTrue(self.hub.phones[0][1].startswith("Laundry room "))
+
+
+class SpokenTests(Base):
+    def test_waits_and_coalesces(self):
+        self.hub.settings["phone_alerts"] = []
+        self.finish()
+        self.clock.t += 20
+        self.finish(serial="SA000002N", gen=1, cid="c2")
+        self.tick_until(self.clock.t + 39)
+        self.assertEqual(self.hub.spoken, [])
+        self.tick_until(self.clock.t + 50)
+        (text, spk, vol), = self.hub.spoken
+        self.assertEqual(text, "The laundry cycle on BDL Left has completed. "
+                               "The laundry cycle on BDL Right has completed.")
+        self.assertEqual((spk, vol), (("sonos:1",), 40))
+        self.tick_until(self.clock.t + 200)
+        self.assertEqual(len(self.hub.spoken), 1, "spoken at most once")
+
+    def test_not_sent_is_retried_twice(self):
+        self.hub.settings["phone_alerts"] = []
+        self.hub.not_sent = 5
+        self.finish()
+        self.tick_until(self.clock.t + 400)
+        self.assertEqual(self.hub.spoken, [])
+        self.assertEqual(self.store.data["outbox"], [])
+        self.hub.not_sent = 1
+        self.finish(cid="c9")
+        self.tick_until(self.clock.t + 100)
+        self.assertEqual(len(self.hub.spoken), 1)
+
+    def test_spent_before_dispatch(self):
+        self.hub.settings["phone_alerts"] = []
+        self.finish()
+        seen = []
+
+        def boom(text, speakers, volume):
+            seen.append([i["state"] for i in self.store.data["outbox"]])
+            raise RuntimeError("lost reply")
+        self.hub.announce = boom
+        self.tick_until(self.clock.t + 61)
+        self.assertEqual(seen, [["spent"]])
+        self.tick_until(self.clock.t + 400)
+        self.assertEqual(len(seen), 1, "a reply we never got is not retried")
+
+    def test_nothing_spoken_at_night_or_unknown(self):
+        self.hub.settings["phone_alerts"] = []
+        for q in ((True, True), (None, False), (False, False)):
+            self.hub.q = q
+            self.finish(cid=str(q))
+            self.tick_until(self.clock.t + 61)
+        self.assertEqual(self.hub.spoken, [])
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_fault_spoken_now(self):
+        self.hub.settings["phone_alerts"] = []
+        self.box.fault({"serial": "SA000001N", "gen": 3, "fault_id": "f1", "code": "drain_timeout",
+                        "at": self.clock.t})
+        self.box.tick()
+        self.assertEqual(self.hub.spoken[0][0], "The laundry cycle on BDL Left stopped: the water didn't drain.")
+
+    def test_no_speakers_no_items(self):
+        self.hub.settings["speakers"] = []
+        self.hub.settings["phone_alerts"] = []
+        self.assertEqual(self.finish(), [])
+
+
+class PopupTests(Base):
+    def test_day_popup(self):
+        self.hub.settings["announce"] = False
+        self.finish()
+        p, = self.hub.popups
+        self.assertEqual(p["ttl"], 15)
+        self.assertEqual(p["key"], "done:SA000001N:2026-12-21T21:16:17.000Z")
+        self.assertEqual(p["title"], "Laundry done")
+        self.assertEqual(p["message"], "The laundry cycle on BDL Left has completed.")
+        self.assertTrue(p["body"].startswith("BDL Left · finished at "))
+        self.assertIsNone(p["sound"])
+        self.assertTrue(p["wake"])
+        self.assertFalse(p["admins_only"])
+
+    def test_silent_when_speech_follows(self):
+        self.finish()
+        self.assertEqual(self.hub.popups[0]["sound"], "none")
+
+    def test_night_never_wakes(self):
+        for q in ((True, True), (None, False)):
+            self.hub.q = q
+            self.hub.popups.clear()
+            self.finish(cid=str(q))
+            p, = self.hub.popups
+            self.assertFalse(p["wake"])
+            self.assertEqual(p["sound"], "none")
+
+    def test_fault_popup_fixed_text(self):
+        self.box.fault({"serial": "SA000001N", "gen": 3, "fault_id": "f1", "code": "laundry_fault",
+                        "at": self.clock.t, "erd_time": "x"})
+        p, = self.hub.popups
+        self.assertEqual(p["title"], "Laundry stopped")
+        self.assertEqual(p["tone"], "warn")
+        self.assertEqual(p["message"], "The laundry cycle on BDL Left stopped with a fault. "
+                                       "Check the machine's display.")
+        self.assertIn("stopped at", p["body"])
+
+    def test_late_or_unbound_or_off(self):
+        self.box.finish(fin(at=self.clock.t - 1801))
+        self.box.finish(fin(serial="SA000009N", at=self.clock.t))
+        self.hub.settings["show_on_screens"] = False
+        self.finish(cid="c3")
+        self.assertEqual(self.hub.popups, [])
+
+
+class TextTests(unittest.TestCase):
+    def test_manifest_values_match(self):
+        from smarthq import plugin
+        self.assertEqual(texts.DEFAULT_MESSAGE, plugin.DEFAULT_MESSAGE)
+        self.assertEqual(texts.MESSAGE_MAX, plugin.MESSAGE_MAX)
+        from bdh_sdk import alerts
+        self.assertEqual(texts.MAX_TTS_TEXT, alerts.MAX_TTS_TEXT)
+        self.assertEqual(texts.MAX_POPUP_MESSAGE, alerts.MAX_MESSAGE)
+
+    def test_banned_words(self):
+        import re
+        for s in texts.all_strings():
+            for w in texts.BANNED:
+                self.assertIsNone(re.search(r"\b" + re.escape(w) + r"\b", s, re.I), (w, s))
+
+    def test_message_template(self):
+        self.assertEqual(texts.message_text("", "X"), texts.DEFAULT_MESSAGE)
+        self.assertEqual(texts.message_text("{machine} {other}", "X"), "X {other}")
+        long = "word " * 80
+        self.assertLessEqual(len(texts.spoken_done(long, "X")), texts.MAX_TTS_TEXT)
+        self.assertFalse(texts.spoken_done(long, "X").endswith(" "))
+
+    def test_batch(self):
+        self.assertEqual(texts.batch_spoken(["a", "a", "b"]), ["a b"])
+        long = ["x" * 150, "y" * 150]
+        self.assertEqual(texts.batch_spoken(long), long)
+
+    def test_times(self):
+        self.assertEqual(texts.duration(59), "1 min")
+        self.assertEqual(texts.duration(3600 + 120), "1 h 2 min")
+        self.assertIn("finished: ran", texts.done_body("L", None, 1_766_350_000 - 3000, 1_766_350_000))
+
+
+if __name__ == "__main__":
+    unittest.main()

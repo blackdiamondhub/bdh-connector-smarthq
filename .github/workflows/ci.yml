@@ -1,0 +1,15 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  hub:
+    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
+    with:
+      app_id: smarthq
+      sdk_ref: v0
+      # No browser tests: the connector has no pages.
+      selenium: false

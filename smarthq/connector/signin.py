@@ -1,0 +1,1077 @@
+"""Sign-in: the gate, restart-safe tokens and the admin's taps (plan v16.3 §1.3, §1.4, §1.7, §1.8).
+
+Everything here runs on the worker's event loop. One ``asyncio.Lock`` (the sign-in lock) covers every
+password sign-in, every tap, every token write and every credential change, so none of them interleave.
+
+What leaves for GE, and when:
+- the **automatic** path (start, a refused refresh token, a credential change): at most one password sign-in
+  through the gate; it stops at GE's two-step redirect (the guard refuses ``/account/*``) and never asks for a
+  code;
+- **Send code** (``mfa_send``): a password sign-in with the chooser permit armed, the chooser GET, A, then B;
+  or, on a live attempt, A and B only;
+- **Sign in** (``mfa_verify``): one code POST, then (after the hook has answered) the token exchange;
+- **Accept** (``accept``): the one terms or consent POST of the paused attempt.
+
+Every debit is committed to the local store before the request it pays for. Codes, passwords and tokens are
+never logged, stored locally or returned.
+"""
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import secrets as _rand
+import time
+
+import aiohttp
+from yarl import URL
+
+from bdh_sdk import appliances as ap
+from bdh_sdk import secrets as _vault
+from bdh_sdk import settings as _settings
+from gehomesdk.clients.async_login_flows import _handle_response, async_exchange_authorization_code
+from gehomesdk.clients.smart_hq_login import GeSmartHqLogin
+from gehomesdk.exception import GeAuthFailedError, GeGeneralServerError
+
+from . import guard
+
+log = logging.getLogger(__name__)
+
+APP = "smarthq"
+ACC = "https://" + guard.ACCOUNTS[1]
+REGION = "US"
+
+CHALLENGE_S = 600          # a challenge lives 10 min (§1.7.2)
+ATTEMPT_S = 600            # GE's code validity, assumed (§1.8.1)
+EPISODE_SENDS, DAY_SENDS = 3, 6
+EPISODE_CODES, DAY_CODES = 2, 4
+RESEND_S = 60
+PASSWORDS_DAY, PASSWORD_GAP_S = 3, 600
+DAY = 86400
+HOLD_TOO_MANY_S = 900
+HOLD_LOCKED_S = 3600
+BUSY_DEFAULT_S, BUSY_MAX_S = 300, 21600
+BACKOFF_S = (900, 1800, 3600, 21600)
+SAVE_S = 600               # save_until: 10 min after the code was taken
+FINISH_POLL_S = 30         # the token exchange retries once within 30 s of the callback
+EXCHANGE_TIMEOUT_S = 10
+
+PUSHED = {"bad_credentials", "needs_terms", "needs_consent", "mfa_unsupported", "refused"}
+NO_AUTO = {"needs_mfa", "mfa_locked", "bad_credentials", "mfa_unsupported"}
+
+
+class Unavailable(Exception):
+    """The hub can't fence token writes (an older hub): the connector stops before any GE request."""
+
+
+class Vault:
+    """The hub side: the account's credentials and the session record. Blocking (broker RPCs)."""
+
+    def creds(self):
+        rec = _vault.get_record("password", app=APP)
+        with _settings.strict(time.monotonic() + 10):
+            email = _settings.app_setting(APP, "email", "")
+        return (email or "").strip(), rec.value or "", rec.cred_rev or ""
+
+    def record(self, name):
+        return _vault.get_record(name, app=APP)
+
+    def write(self, name, value, rev, cred_rev):
+        return _vault.set(name, value, app=APP, rev=rev, cred_rev=cred_rev)
+
+
+def mask_email(email):
+    """``s•••@gmail.com`` (ux.md §3)."""
+    local, at, domain = (email or "").partition("@")
+    if not at or not local:
+        return ""
+    return local[0] + "•••@" + domain
+
+
+def fingerprint(key, token):
+    return hmac.new(key.encode(), token.encode(), hashlib.sha256).hexdigest()
+
+
+class Attempt:
+    """One password sign-in and its cookie jar: live in the code stage, or paused on terms or consent."""
+
+    def __init__(self, session, log_, permits, cred_gen, mono):
+        self.id = _rand.token_hex(8)
+        self.session, self.log, self.permits = session, log_, permits
+        self.cred_gen = cred_gen
+        self.created = mono
+        self.stage = "send"        # send | code | paused
+        self.code_at = None        # monotonic: when B left (the code's 10 minutes start here)
+        self.purpose = ""          # terms | consent while paused
+
+    async def close(self):
+        try:
+            await self.session.close()
+        except Exception:
+            pass
+
+
+class Account:
+    def __init__(self, store, vault=None, *, session_kw=None, mono=time.monotonic, wall=time.time,
+                 on_token=None, on_signed_out=None, notify=None, machines=None):
+        self.store = store
+        self.vault = vault or Vault()
+        self.session_kw = dict(session_kw or {})
+        self.mono, self.wall = mono, wall
+        self.on_token = on_token            # async (refresh_token) -> None: (re)start the client
+        self.on_signed_out = on_signed_out  # async () -> None: stop the client
+        self.notify = notify                # (reason, occurrence_id, cred_mac, retry_at) -> None: one push
+        self.machines = machines or (lambda: ())
+        self.lock = asyncio.Lock()
+        self.cred_gen = 0
+        self.email = self.password = ""
+        self.cred_mac = ""
+        self.token = None                   # the current refresh token, memory only
+        self.attempt = None
+        self.challenges = {}                # id -> {step, purpose, stage, cred_rev, cred_gen, attempt, expires}
+        self.step = 0                       # bumped by every tap: a tap consumes every challenge of its step
+        self.finish_task = None
+        self.unavailable = False
+        self.last_expiry_signin = None      # §1.7.2: one fresh attempt per 10 min after an expired tap
+        self.tasks = set()
+
+    # -- persisted account fields ----------------------------------------------------------------------
+    @property
+    def acct(self):
+        return self.store.data["account"]
+
+    def _set(self, **kw):
+        def mut(d):
+            d["account"].update(kw)
+        self.store.commit(mut)
+
+    def _episode(self):
+        return self.acct.get("episode") or {"sends": 0, "codes": 0, "resend_at": 0}
+
+    def _new_episode(self, d):
+        d["account"]["episode"] = {"sends": 0, "codes": 0, "resend_at": 0}
+
+    def state(self):
+        return self.acct.get("state") or "starting"
+
+    def _enter(self, state, *, reason="", by_tap=False, last_error="", retry_at=None):
+        """Enter a state. A state entered without a tap is a new occurrence and pushes once (§1.3, §4.1.3);
+        one an admin's tap caused keeps the current occurrence and sends nothing."""
+        cur = self.acct
+        new_occ = not by_tap and (cur.get("state") != state or cur.get("mfa_reason", "") != reason)
+        occ = _rand.token_hex(8) if new_occ else cur.get("occurrence_id") or _rand.token_hex(8)
+        push = new_occ and (state in PUSHED or (state == "needs_mfa" and reason == "signed_out"))
+        self._set(state=state, mfa_reason=reason, last_error=last_error, retry_at=retry_at, occurrence_id=occ)
+        if push and self.notify is not None:
+            key_reason = "signed_out" if state == "needs_mfa" else state
+            self.notify(key_reason, occ, self.cred_mac[:12], retry_at)
+
+    def _hold(self, kind):
+        until = self.store.data["holds"].get(kind) or 0
+        return until if until > self.wall() else None
+
+    def _set_hold(self, kind, seconds):
+        until = self.wall() + seconds
+
+        def mut(d):
+            d["holds"][kind] = until
+            if kind in ("too_many", "locked"):
+                self._new_episode(d)  # a hold ends the episode (§1.8.1)
+        self.store.commit(mut)
+        return until
+
+    def _session(self, permits):
+        return guard.make_session(permits=permits, **self.session_kw)
+
+    def _spawn(self, coro):
+        t = asyncio.ensure_future(coro)
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
+        return t
+
+    # -- names -----------------------------------------------------------------------------------------
+    def _mac(self, email, password):
+        salt = self.store.data["salt"]
+        return hmac.new(salt.encode(), (email + "\0" + password).encode(), hashlib.sha256).hexdigest()
+
+    @property
+    def record_name(self):
+        return "session_" + self.cred_mac[:16]
+
+    # -- start, polling, credential changes --------------------------------------------------------------
+    async def start(self):
+        """Read the credentials, reconcile a pending save, then resume from the vault or run the gate."""
+        async with self.lock:
+            try:
+                email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
+            except _vault.Unsupported:
+                self.unavailable = True
+                log.warning("hub can't fence token writes; stopped")
+                return
+            self.email, self.password = email, password
+            self.cred_mac = self._mac(email, password) if email and password else ""
+            if self.acct.get("cred_mac") != self.cred_mac:
+                self._reset_for_new_creds(cred_rev)
+            elif self.acct.get("cred_rev") != cred_rev:
+                self._set(cred_rev=cred_rev)
+            if not self.cred_mac:
+                self._enter("starting")
+                return
+            if self.store.data.get("pending"):
+                if await self._reconcile_pending(cred_rev):
+                    return
+            await self._resume_or_gate(reason=self.acct.get("mfa_reason") or "first")
+
+    async def poll(self):
+        """The 60 s uncached credential read (§1.4): a new ``cred_rev`` is a save."""
+        if self.unavailable:
+            return
+        try:
+            email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
+        except _vault.Unsupported:
+            return
+        except Exception as exc:
+            log.info("credential read failed: %s", type(exc).__name__)
+            return
+        if cred_rev == self.acct.get("cred_rev"):
+            return
+        async with self.lock:
+            await self._saved(email, password, cred_rev)
+
+    async def _saved(self, email, password, cred_rev):
+        mac = self._mac(email, password) if email and password else ""
+        if mac != self.cred_mac:
+            await self._drop_everything()
+            self.email, self.password, self.cred_mac = email, password, mac
+            self._reset_for_new_creds(cred_rev)
+            if not mac:
+                self._enter("starting")
+                return
+            await self._resume_or_gate(reason="first")
+            return
+        # The same values saved again: only mfa_unsupported reacts, with one gated sign-in (UX change 6).
+        self._set(cred_rev=cred_rev)
+        self._drop_challenges()
+        if self.state() == "mfa_unsupported" and not (self._hold("locked") or self._hold("too_many")):
+            await self._auto_signin(reason="first", allow_from=("mfa_unsupported",))
+
+    def _reset_for_new_creds(self, cred_rev):
+        self.cred_gen += 1
+
+        def mut(d):
+            d["account"] = {"cred_mac": self.cred_mac, "cred_rev": cred_rev, "state": "starting",
+                            "occurrence_id": _rand.token_hex(8), "rev": 0, "dead_rev": 0}
+            self._new_episode(d)
+            d["holds"].pop("too_many", None)
+            d["holds"].pop("backoff", None)
+            d["backoff_step"] = 0
+            d["pending"] = None
+        self.store.commit(mut)
+
+    async def _drop_everything(self):
+        self.cred_gen += 1
+        self.token = None
+        self._drop_challenges()
+        await self._drop_attempt()
+        if self.finish_task is not None and not self.finish_task.done():
+            self.finish_task.cancel()
+        self.finish_task = None
+        if self.on_signed_out is not None:
+            await self.on_signed_out()
+
+    def _drop_challenges(self):
+        self.challenges.clear()
+        self.step += 1
+
+    async def _drop_attempt(self):
+        att, self.attempt = self.attempt, None
+        if att is not None:
+            await att.close()
+
+    async def _resume_or_gate(self, reason):
+        """Use the stored token for these credentials if there is one; else the gate (automatic)."""
+        if self.state() in NO_AUTO:
+            return
+        try:
+            rec = await asyncio.to_thread(self.vault.record, self.record_name)
+        except _vault.Unsupported:
+            self.unavailable = True
+            log.warning("hub can't fence token writes; stopped")
+            return
+        token = self._token_from(rec)
+        if token:
+            self.token = token
+            self._set(rev=rec.rev or 0)
+            if self.state() != "ok":
+                self._enter("ok")
+            if self.on_token is not None:
+                await self.on_token(token)
+            return
+        await self._auto_signin(reason=reason)
+
+    def _token_from(self, rec):
+        if rec is None or not rec.value or not rec.rev or rec.rev <= (self.acct.get("dead_rev") or 0):
+            return None
+        try:
+            doc = json.loads(rec.value)
+        except ValueError:
+            return None
+        if not isinstance(doc, dict) or doc.get("cred_mac") != self.cred_mac:
+            return None
+        tok = doc.get("refresh_token")
+        return tok if isinstance(tok, str) and tok else None
+
+    # -- the client's reports ----------------------------------------------------------------------------
+    async def revoked(self):
+        """GE refused the refresh token (§1.8.3): one gated password sign-in, never a code."""
+        async with self.lock:
+            self.token = None
+            self._set(dead_rev=self.acct.get("rev") or 0)
+            if self.on_signed_out is not None:
+                await self.on_signed_out()
+            if self.state() in NO_AUTO:
+                return
+            if self._hold("locked") or self._hold("too_many"):
+                self._enter("needs_mfa", reason="signed_out")
+                return
+            await self._auto_signin(reason="signed_out")
+
+    async def rotated(self, refresh_token):
+        """A rotated refresh token from the client: fenced write at rev + 1 (§1.4)."""
+        async with self.lock:
+            if self.token is None:
+                return
+            self.token = refresh_token
+            res = await self._write_token(refresh_token, self.acct.get("cred_rev") or "")
+        if res == "cred_changed":
+            await self.poll()
+        elif res == "failed":
+            log.info("rotated token not saved yet; retrying in the background")
+            self._spawn(self._retry_rotation(refresh_token))
+
+    async def _retry_rotation(self, refresh_token, delay=5):
+        while True:
+            await asyncio.sleep(delay)
+            async with self.lock:
+                if self.token != refresh_token:
+                    return
+                res = await self._write_token(refresh_token, self.acct.get("cred_rev") or "")
+            if res != "failed":
+                return
+            delay = min(delay * 2, 300)
+
+    async def _write_token(self, token, cred_rev, attempts=3):
+        rev = (self.acct.get("rev") or 0) + 1
+        value = json.dumps({"cred_mac": self.cred_mac, "refresh_token": token, "saved_at": int(self.wall())})
+        for _ in range(attempts):
+            try:
+                res = await asyncio.to_thread(self.vault.write, self.record_name, value, rev, cred_rev)
+            except _vault.Unsupported:
+                self.unavailable = True
+                return "unsupported"
+            except Exception as exc:
+                log.info("token write failed: %s", type(exc).__name__)
+                return "failed"
+            if res.result in ("written", "same"):
+                self._set(rev=rev)
+                return "ok"
+            if res.result == "cred_changed":
+                return "cred_changed"
+            rev = (res.rev or rev) + 1  # conflict: a newer rotation is stored under this name
+        return "failed"
+
+    # -- the gate (automatic password sign-ins) -----------------------------------------------------------
+    def _password_refusal(self, now):
+        """None if a password sign-in may run now, else (outcome, retry_at)."""
+        busy = self._hold("busy")
+        if busy:
+            return "busy", busy
+        times = sorted(t for t in self.store.data["limits"]["passwords"] if now - t < DAY)
+        if len(times) >= PASSWORDS_DAY:
+            return "daily_limit", times[0] + DAY
+        if times and now - times[-1] < PASSWORD_GAP_S:
+            return "too_soon", times[-1] + PASSWORD_GAP_S
+        return None
+
+    def _debit(self, kind, extra=None):
+        now = self.wall()
+
+        def mut(d):
+            self.store.prune(d, DAY, now, kind)
+            d["limits"][kind].append(now)
+            if extra is not None:
+                extra(d)
+        self.store.commit(mut)
+
+    async def _auto_signin(self, reason, allow_from=None):
+        state = self.state()
+        if state in NO_AUTO and (allow_from is None or state not in allow_from):
+            return
+        if self._hold("locked") or self._hold("too_many"):
+            return
+        backoff = self._hold("backoff")
+        if backoff:
+            return
+        if self._password_refusal(self.wall()) is not None:
+            return
+        self._debit("passwords")
+        await self._drop_attempt()
+        permits = guard.Permits(clock=self.mono)
+        session, glog = self._session(permits)
+        att = Attempt(session, glog, permits, self.cred_gen, self.mono())
+        keep = False
+        try:
+            res = await asyncio.wait_for(GeSmartHqLogin(session).async_login(self.email, self.password, REGION),
+                                         30)
+            if getattr(res, "mfa_required", False):
+                self._enter("needs_mfa", reason=reason)  # the guard stopped the walk before any chooser GET
+                return
+            token = (res.token or {}).get("refresh_token")
+            if not token:
+                self._failed_gate("refused")
+                return
+            await self._signed_in(token, self.acct.get("cred_rev") or "", by_tap=False)
+        except guard.Refused as exc:
+            keep = self._refused_walk(exc, att, by_tap=False, reason=reason)
+        except GeAuthFailedError as exc:
+            self._auth_failed(exc, permits, by_tap=False)
+        except (GeGeneralServerError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            log.info("sign-in failed (transient): %s", type(exc).__name__)
+            self._failed_gate(None)
+        finally:
+            if keep:
+                self.attempt = att
+            else:
+                await att.close()
+
+    def _failed_gate(self, state):
+        step = min(self.store.data["backoff_step"], len(BACKOFF_S) - 1)
+        until = self.wall() + BACKOFF_S[step]
+
+        def mut(d):
+            d["holds"]["backoff"] = until
+            d["backoff_step"] = step + 1
+        self.store.commit(mut)
+        if state is not None:
+            self._enter(state, retry_at=until)
+        elif self.state() == "ok":
+            self._enter("starting")
+
+    def _auth_failed(self, exc, permits, by_tap):
+        if permits.last_status == 429:
+            self._busy(permits.retry_after)
+            return "busy"
+        if str(exc).startswith("Authentication failed:"):
+            self._enter("bad_credentials", by_tap=by_tap)
+            return "bad_credentials"
+        if by_tap:
+            return "rejected"
+        self._failed_gate("refused")
+        return "refused"
+
+    def _busy(self, retry_after):
+        try:
+            secs = int(retry_after)
+        except (TypeError, ValueError):
+            secs = BUSY_DEFAULT_S
+        secs = max(1, min(secs, BUSY_MAX_S))
+        return self._set_hold("busy", secs)
+
+    def _refused_walk(self, exc, att, by_tap, reason):
+        """GE's walk reached a page the guard won't go past. True when the attempt is kept (paused)."""
+        if exc.reason == "mfa":
+            self._enter("needs_mfa", reason=reason, by_tap=by_tap)
+            return False
+        if exc.reason == "mfa_enrolment":
+            self._enter("mfa_unsupported", by_tap=by_tap)
+            return False
+        if exc.reason in ("needs_terms", "needs_consent"):
+            page = att.permits.accept_page
+            kind = "terms" if exc.reason == "needs_terms" else "consent"
+            if page and page.get("kind") == kind and not page.get("invalid"):
+                att.stage, att.purpose = "paused", kind
+                self._enter(exc.reason, by_tap=by_tap)
+                return True
+            log.info("GE's %s page didn't validate", kind)
+            self._enter("refused", by_tap=by_tap)
+            return False
+        log.info("sign-in walk refused: %s", exc.reason)
+        self._enter("refused", by_tap=by_tap)
+        return False
+
+    async def _signed_in(self, token, cred_rev, by_tap):
+        """A fresh refresh token outside any tap (or after the hook returned): save it, fenced, then run."""
+        self.token = token
+        res = await self._write_token(token, cred_rev)
+        if res == "ok":
+            def mut(d):
+                d["backoff_step"] = 0
+                d["holds"].pop("backoff", None)
+                self._new_episode(d)
+            self.store.commit(mut)
+            self._enter("ok", by_tap=by_tap)
+            if self.on_token is not None:
+                await self.on_token(token)
+            return "ok"
+        self.token = None
+        return res
+
+    # -- the account hook --------------------------------------------------------------------------------
+    def _live_attempt(self):
+        att = self.attempt
+        if att is None or att.cred_gen != self.cred_gen:
+            return None
+        if att.stage == "code" and self.mono() - (att.code_at or att.created) > ATTEMPT_S:
+            return None
+        if att.stage == "paused" and self.mono() - att.created > ATTEMPT_S:
+            return None
+        return att
+
+    def _challenge(self, cred_rev, purpose, stage):
+        """A challenge for the current step. An earlier one for the same step stays valid: another tab
+        reading the card doesn't void it. Whichever tap comes first consumes the step."""
+        now = self.mono()
+        for cid, c in self.challenges.items():
+            if (c["step"] == self.step and c["cred_rev"] == cred_rev and c["purpose"] == purpose
+                    and c["stage"] == stage and c["expires"] - now > CHALLENGE_S / 2):
+                return cid
+        self.challenges = {k: c for k, c in self.challenges.items()
+                           if c["step"] == self.step and c["expires"] > now}
+        cid = _rand.token_hex(16)
+        att = self.attempt
+        self.challenges[cid] = {"step": self.step, "purpose": purpose, "stage": stage, "cred_rev": cred_rev,
+                                "cred_gen": self.cred_gen, "attempt": att.id if att else None,
+                                "expires": now + CHALLENGE_S}
+        return cid
+
+    def account_state(self, cred_rev):
+        acct, now = self.acct, self.wall()
+        email = mask_email(self.email)
+        if self.unavailable:
+            return ap.AccountState("starting", email=email)
+        if cred_rev != acct.get("cred_rev"):
+            # A save the 60 s poll hasn't seen yet: no challenge until it has.
+            self._spawn(self.poll())
+            return ap.AccountState("starting", email=email)
+        if self.state() == "mfa_locked" and not self._hold("locked"):
+            # The hold is over: back to Send code, and nothing signs in by itself (UX change 4).
+            self._enter("needs_mfa", reason=acct.get("mfa_reason") or "first", by_tap=True)
+        state = self.state()
+        last_error = acct.get("last_error") or ""
+        kw = {"email": email, "last_error": last_error}
+        if acct.get("retry_at"):
+            kw["retry_at"] = acct["retry_at"]
+        if state == "ok":
+            machines = tuple(self.machines())[:ap.MAX_ACCOUNT_MACHINES]
+            if machines:
+                kw.update(machines=machines, machines_cred_rev=cred_rev)
+            return ap.AccountState("ok", **kw)
+        if state == "finishing":
+            if self.store.data.get("pending"):
+                kw["save_until"] = self.store.data["pending"].get("save_until")
+            return ap.AccountState("finishing", **kw)
+        if state in ("needs_terms", "needs_consent"):
+            att = self._live_attempt()
+            if att is not None and att.stage == "paused":
+                kw.update(challenge=self._challenge(cred_rev, att.purpose, "accept"), purpose=att.purpose,
+                          terms_url=(att.permits.accept_page or {}).get("terms_url", ""))
+            return ap.AccountState(state, **kw)
+        if state == "needs_mfa":
+            ep = self._episode()
+            att = self._live_attempt()
+            stage = "code" if att is not None and att.stage == "code" else "send"
+            hold = max(self._hold("too_many") or 0, self._hold("locked") or 0)
+            kw.update(mfa_stage=stage, mfa_reason=acct.get("mfa_reason") or "first",
+                      challenge=self._challenge(cred_rev, "mfa", stage), purpose="mfa")
+            if hold:
+                kw["hold_until"] = hold
+            if stage == "code" and ep.get("resend_at", 0) > now:
+                kw["resend_at"] = ep["resend_at"]
+            if last_error == "wrong_code":
+                kw["tries_left"] = max(0, EPISODE_CODES - ep.get("codes", 0))
+            return ap.AccountState("needs_mfa", **kw)
+        if state == "mfa_locked":
+            hold = self._hold("locked")
+            if hold:
+                kw["hold_until"] = hold
+            return ap.AccountState("mfa_locked", **kw)
+        return ap.AccountState(state, **kw)
+
+    # -- the account_accept hook -------------------------------------------------------------------------
+    async def accept(self, challenge, cred_rev, mono_deadline, action, code=None):
+        if self.unavailable:
+            return ap.AccountResult("stale")
+        if self.mono() >= mono_deadline:
+            return ap.AccountResult("stale")
+        if action == "mfa_verify":
+            try:
+                code = ap.normalize_code(code)
+            except ValueError:
+                return ap.AccountResult("bad_format")
+        async with self.lock:
+            # Checked again after the lock: a wait here must not outlive the hub's deadline.
+            if self.mono() >= mono_deadline - 1:
+                return ap.AccountResult("stale")
+            c = self.challenges.get(challenge)
+            want = {"accept": ("terms", "consent"), "mfa_send": ("mfa",), "mfa_verify": ("mfa",)}[action]
+            if (c is None or c["step"] != self.step or c["expires"] <= self.mono() or c["cred_gen"] != self.cred_gen
+                    or c["cred_rev"] != cred_rev or cred_rev != self.acct.get("cred_rev")
+                    or c["purpose"] not in want or (action == "mfa_verify" and c["stage"] != "code")):
+                if c is not None and c["expires"] <= self.mono() and action == "accept":
+                    self._fresh_form_after_expiry()
+                return ap.AccountResult("stale")
+            # Consume: every challenge of this step is spent by this one tap.
+            self._drop_challenges()
+            if action == "accept":
+                return await self._accept(c, mono_deadline)
+            if action == "mfa_send":
+                return await self._send(mono_deadline)
+            return await self._verify(code, mono_deadline)
+
+    def _fresh_form_after_expiry(self):
+        now = self.mono()
+        if self.last_expiry_signin is None or now - self.last_expiry_signin >= CHALLENGE_S:
+            self.last_expiry_signin = now
+            self._spawn(self._expired_retry())
+
+    async def _expired_retry(self):
+        async with self.lock:
+            await self._auto_signin(reason=self.acct.get("mfa_reason") or "first",
+                                    allow_from=("needs_terms", "needs_consent"))
+
+    def _hold_refusal(self):
+        locked = self._hold("locked")
+        if locked:
+            return ap.AccountResult("locked")
+        too_many = self._hold("too_many")
+        if too_many:
+            return ap.AccountResult("too_many", retry_at=too_many)
+        busy = self._hold("busy")
+        if busy:
+            return ap.AccountResult("busy", retry_at=busy)
+        return None
+
+    def _remaining(self, mono_deadline):
+        return mono_deadline - self.mono() - 1
+
+    # Send code (§1.8.1 steps 1–8).
+    async def _send(self, mono_deadline):
+        now = self.wall()
+        att = self._live_attempt()
+        if att is not None and att.stage != "code":
+            att = None
+        if att is None and self.attempt is not None:
+            await self._drop_attempt()  # v16.3: an expired attempt is dropped before the limits are read
+        refusal = self._hold_refusal()
+        if refusal:
+            return refusal
+        ep = self._episode()
+        if att is not None and ep.get("resend_at", 0) > now:
+            return ap.AccountResult("too_soon", retry_at=ep["resend_at"])
+        if ep.get("sends", 0) >= EPISODE_SENDS:
+            until = self._set_hold("too_many", HOLD_TOO_MANY_S)
+            self._set(last_error="too_many")
+            return ap.AccountResult("too_many", retry_at=until)
+        day = sorted(t for t in self.store.data["limits"]["sends"] if now - t < DAY)
+        if len(day) >= DAY_SENDS:
+            return ap.AccountResult("too_many", retry_at=day[0] + DAY)
+        if att is None:
+            refused = self._password_refusal(now)
+            if refused is not None:
+                outcome, at = refused
+                return ap.AccountResult(outcome, retry_at=at)
+            att, early = await self._tap_signin(mono_deadline)
+            if early is not None:
+                return early
+        return await self._a_then_b(att, mono_deadline)
+
+    async def _tap_signin(self, mono_deadline):
+        """The password sign-in of a Send code tap, with the chooser permit armed. (attempt, None) when the
+        chooser validated, else (None, result)."""
+        self._debit("passwords")
+        permits = guard.Permits(clock=self.mono)
+        permits.arm_chooser()
+        session, glog = self._session(permits)
+        att = Attempt(session, glog, permits, self.cred_gen, self.mono())
+        keep = False
+        try:
+            remaining = self._remaining(mono_deadline)
+            if remaining <= 0:
+                return None, ap.AccountResult("send_failed")
+            res = await asyncio.wait_for(GeSmartHqLogin(session).async_login(self.email, self.password, REGION),
+                                         remaining)
+            if not getattr(res, "mfa_required", False):
+                token = (res.token or {}).get("refresh_token")
+                if not token:
+                    return None, ap.AccountResult("rejected")
+                self._finish_later(token=token)
+                return None, ap.AccountResult("finishing")
+            if permits.chooser != "used" or not permits.chooser_valid:
+                self._enter("mfa_unsupported", by_tap=True)
+                return None, ap.AccountResult("send_failed", next_state="mfa_unsupported")
+            keep = True
+            return att, None
+        except guard.Refused as exc:
+            keep = self._refused_walk(exc, att, by_tap=True, reason=self.acct.get("mfa_reason") or "first")
+            nxt = self.state()
+            return None, ap.AccountResult("rejected", next_state=nxt if nxt != "needs_mfa" else "")
+        except GeAuthFailedError as exc:
+            what = self._auth_failed(exc, permits, by_tap=True)
+            if what == "busy":
+                return None, ap.AccountResult("busy", retry_at=self._hold("busy") or self.wall() + BUSY_DEFAULT_S)
+            if what == "bad_credentials":
+                return None, ap.AccountResult("rejected", next_state="bad_credentials")
+            return None, ap.AccountResult("rejected")
+        except (asyncio.TimeoutError, aiohttp.ClientError, GeGeneralServerError, OSError) as exc:
+            log.info("tapped sign-in failed: %s", type(exc).__name__)
+            return None, ap.AccountResult("no_answer")
+        finally:
+            if keep:
+                await self._drop_attempt()
+                self.attempt = att
+            else:
+                await att.close()
+
+    async def _a_then_b(self, att, mono_deadline):
+        p = att.permits
+        if self._remaining(mono_deadline) <= 0:
+            return ap.AccountResult("send_failed")
+        try:
+            p.mint_send(mono_deadline - 1)
+        except PermissionError:
+            return ap.AccountResult("send_failed")
+        try:
+            async with att.session.post(ACC + guard.SEND_A_PATH,
+                                        data={"mfaType": p.method, "_csrf": p.mfa["body"]["_csrf"]},
+                                        allow_redirects=False,
+                                        timeout=aiohttp.ClientTimeout(total=self._remaining(mono_deadline))):
+                pass
+        except (guard.Refused, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            p.lock("A " + type(exc).__name__)
+            return await self._send_failed(att)
+        if p.last_status == 429:
+            return ap.AccountResult("busy", retry_at=self._busy(p.retry_after))
+        if p.locked or not p.interstitial or p.interstitial.get("invalid"):
+            return await self._send_failed(att)
+        if self._remaining(mono_deadline) <= 0:
+            return await self._send_failed(att)  # step 8: nothing debited, B never sent
+        now = self.wall()
+
+        def debit(d):
+            ep = d["account"].get("episode") or {"sends": 0, "codes": 0, "resend_at": 0}
+            ep["sends"] = ep.get("sends", 0) + 1
+            ep["resend_at"] = now + RESEND_S
+            d["account"]["episode"] = ep
+        try:
+            self._debit("sends", debit)
+        except OSError:
+            return await self._send_failed(att)
+        try:
+            p.mint_process(mono_deadline - 1)
+        except PermissionError:
+            return await self._send_failed(att)
+        att.stage, att.code_at = "code", self.mono()
+        try:
+            async with att.session.post(ACC + guard.SEND_B_PATH + "?emailType=MFA_VERIFICATION",
+                                        data={"mfaType": p.method, "_csrf": p.interstitial["csrf"]},
+                                        allow_redirects=False,
+                                        timeout=aiohttp.ClientTimeout(total=max(0.1, self._remaining(mono_deadline)))):
+                pass
+        except guard.Refused:
+            return await self._send_failed(att)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            # Step 7: B left; a code may be on its way. The debit stands and the code stage opens.
+            self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
+                        last_error="no_answer")
+            return ap.AccountResult("no_answer")
+        if p.last_status == 429:
+            return ap.AccountResult("busy", retry_at=self._busy(p.retry_after))
+        if p.locked or not p.code_form or p.code_form.get("invalid"):
+            await self._drop_attempt()
+            self._enter("mfa_unsupported", by_tap=True)
+            return ap.AccountResult("send_failed", next_state="mfa_unsupported")
+        self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True)
+        return ap.AccountResult("sent")
+
+    async def _send_failed(self, att):
+        # The attempt's permits are locked after an unexpected reply, so it can't be used again.
+        if self.attempt is att:
+            await self._drop_attempt()
+        self._set(last_error="send_failed")
+        return ap.AccountResult("send_failed")
+
+    # Sign in with the code (§1.8.1 step 3).
+    async def _verify(self, code, mono_deadline):
+        att = self.attempt
+        if att is None or att.cred_gen != self.cred_gen or att.stage != "code":
+            return ap.AccountResult("stale")
+        if self.mono() - (att.code_at or att.created) > ATTEMPT_S:
+            await self._drop_attempt()
+            self._set(last_error="expired")
+            return ap.AccountResult("expired")
+        refusal = self._hold_refusal()
+        if refusal:
+            return refusal
+        p = att.permits
+        if not p.code_form or p.code_form.get("invalid"):
+            # B's reply never arrived: there is no code form to post to (nothing sent, no try counted).
+            return ap.AccountResult("stale")
+        ep, now = self._episode(), self.wall()
+        if ep.get("codes", 0) >= EPISODE_CODES:
+            until = self._set_hold("too_many", HOLD_TOO_MANY_S)
+            await self._drop_attempt()
+            return ap.AccountResult("too_many", retry_at=until)
+        day = sorted(t for t in self.store.data["limits"]["codes"] if now - t < DAY)
+        if len(day) >= DAY_CODES:
+            return ap.AccountResult("too_many", retry_at=day[0] + DAY)
+        if self._remaining(mono_deadline) <= 0:
+            return ap.AccountResult("stale")
+
+        def debit(d):
+            e = d["account"].get("episode") or {"sends": 0, "codes": 0, "resend_at": 0}
+            e["codes"] = e.get("codes", 0) + 1
+            d["account"]["episode"] = e
+        try:
+            self._debit("codes", debit)
+        except OSError:
+            return ap.AccountResult("error")
+        try:
+            p.mint_verify(code, mono_deadline - 1)
+        except PermissionError:
+            return ap.AccountResult("stale")
+        location = None
+        try:
+            async with att.session.post(ACC + guard.VERIFY_PATH,
+                                        data={"mfaType": p.method, "totpCode": code, "_csrf": p.code_form["csrf"]},
+                                        allow_redirects=False,
+                                        timeout=aiohttp.ClientTimeout(total=max(0.1, self._remaining(mono_deadline)))
+                                        ) as resp:
+                status = resp.status
+                if p.after_c == "redirect":
+                    location = resp.headers.get("Location", "")
+        except guard.Refused:
+            return ap.AccountResult("stale")
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            self._set(last_error="no_answer")
+            return ap.AccountResult("no_answer")
+        code = None
+        reason = self.acct.get("mfa_reason") or "first"
+        if status == 429:
+            return ap.AccountResult("busy", retry_at=self._busy(p.retry_after))
+        if p.locked == "ge_locked":
+            self._set_hold("locked", HOLD_LOCKED_S)
+            await self._drop_attempt()
+            self._enter("mfa_locked", by_tap=True)
+            return ap.AccountResult("locked")
+        if location is not None:
+            target = URL(ACC + "/").join(URL(location))
+            auth_code = target.query.get("code")
+            if auth_code and target.host != guard.ACCOUNTS[1]:
+                self._finish_later(auth_code=auth_code, session_att=att)
+                return ap.AccountResult("finishing")
+            if target.host == guard.ACCOUNTS[1] and target.path.startswith("/oauth2/"):
+                self._finish_later(location=str(target), session_att=att)
+                return ap.AccountResult("finishing")
+            await self._drop_attempt()
+            self._set(last_error="")
+            return ap.AccountResult("rejected")
+        if p.after_c == "rerender" and p.code_form and not p.code_form.get("invalid"):
+            if self._episode().get("codes", 0) >= EPISODE_CODES:
+                until = self._set_hold("too_many", HOLD_TOO_MANY_S)
+                await self._drop_attempt()
+                self._enter("needs_mfa", reason=reason, by_tap=True, last_error="too_many")
+                return ap.AccountResult("too_many", retry_at=until)
+            err = "expired" if p.code_form.get("expired") else "wrong_code"
+            self._enter("needs_mfa", reason=reason, by_tap=True, last_error=err)
+            return ap.AccountResult(err)
+        await self._drop_attempt()
+        return ap.AccountResult("rejected")
+
+    # Accept terms or consent (§1.7.2).
+    async def _accept(self, c, mono_deadline):
+        att = self._live_attempt()
+        if att is None or att.stage != "paused" or att.id != c["attempt"] or att.purpose != c["purpose"]:
+            return ap.AccountResult("stale")
+        p = att.permits
+        if self._remaining(mono_deadline) <= 0:
+            return ap.AccountResult("stale")
+        try:
+            p.mint_accept(att.purpose, mono_deadline - 1)
+        except PermissionError:
+            return ap.AccountResult("stale")
+        path = guard.TERMS_PATH if att.purpose == "terms" else guard.CONSENT_PATH
+        body = dict(p.mfa["body"])
+        p.accept_page = None
+        try:
+            async with att.session.post(ACC + path, data=body, allow_redirects=False,
+                                        timeout=aiohttp.ClientTimeout(total=max(0.1, self._remaining(mono_deadline)))
+                                        ) as resp:
+                status, location = resp.status, resp.headers.get("Location")
+        except guard.Refused:
+            return ap.AccountResult("stale")
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return ap.AccountResult("no_answer")
+        if status in (301, 302, 303, 307, 308) and location:
+            target = URL(ACC + "/").join(URL(location))
+            auth_code = target.query.get("code")
+            if auth_code and target.host != guard.ACCOUNTS[1]:
+                self._finish_later(auth_code=auth_code, session_att=att)
+                return ap.AccountResult("accepted")
+            if target.host == guard.ACCOUNTS[1] and target.path == "/oauth2/auth":
+                self._finish_later(location=str(target), session_att=att)
+                return ap.AccountResult("accepted")
+        await self._drop_attempt()
+        return ap.AccountResult("rejected")
+
+    # -- finishing after the hook returned (R9-2) ---------------------------------------------------------
+    def _finish_later(self, *, token=None, auth_code=None, location=None, session_att=None):
+        cred_rev = self.acct.get("cred_rev") or ""
+        if session_att is not None:
+            self.attempt = None  # the follow-up owns the jar now
+        self._set(state="finishing", last_error="")
+        self.finish_task = self._spawn(self._finish(token, auth_code, location, session_att, cred_rev,
+                                                    self.cred_gen, self.mono()))
+
+    async def _finish(self, token, auth_code, location, att, cred_rev, cred_gen, started):
+        await asyncio.sleep(0)  # let the hook's answer go first
+        async with self.lock:
+            try:
+                if cred_gen != self.cred_gen:
+                    return
+                if token is None:
+                    token, paused = await self._exchange(att, auth_code, location, started)
+                    if paused:
+                        return
+                if not token:
+                    self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
+                                last_error="finish_failed")
+                    return
+                await self._save_finished(token, cred_rev, cred_gen)
+            finally:
+                if att is not None and self.attempt is not att:
+                    await att.close()
+
+    async def _exchange(self, att, auth_code, location, started):
+        """The token exchange: (refresh_token|None, paused). A walk can end on terms or consent instead."""
+        for _ in range(2):
+            try:
+                if auth_code is None:
+                    async with att.session.get(location, allow_redirects=False,
+                                               timeout=aiohttp.ClientTimeout(total=EXCHANGE_TIMEOUT_S)) as resp:
+                        auth_code = await _handle_response(att.session, resp)
+                tok = await asyncio.wait_for(async_exchange_authorization_code(att.session, auth_code),
+                                             EXCHANGE_TIMEOUT_S)
+                return tok.get("refresh_token"), False
+            except guard.Refused as exc:
+                if exc.reason in ("needs_terms", "needs_consent"):
+                    kept = self._refused_walk(exc, att, by_tap=True, reason="")
+                    if kept:
+                        self.attempt = att
+                    return None, True
+                return None, False
+            except GeAuthFailedError:
+                return None, False
+            except (aiohttp.ClientError, asyncio.TimeoutError, GeGeneralServerError, OSError):
+                if self.mono() - started > FINISH_POLL_S:
+                    return None, False
+                await asyncio.sleep(1)
+        return None, False
+
+    async def _save_finished(self, token, cred_rev, cred_gen):
+        """Pending marker first, then the fenced write; retried with the same rev until save_until."""
+        rev = (self.acct.get("rev") or 0) + 1
+        key = self._fp_key()
+        until = self.wall() + SAVE_S
+        self.store.commit(lambda d: d.__setitem__("pending", {
+            "name": self.record_name, "rev": rev, "cred_rev": cred_rev, "fp": fingerprint(key, token),
+            "occurrence_id": None, "save_until": until}))
+        self.token = token
+        delay = 2
+        while True:
+            if cred_gen != self.cred_gen:
+                return
+            res = await self._write_token(token, cred_rev)
+            if res == "ok":
+                self.store.commit(lambda d: d.__setitem__("pending", None))
+
+                def mut(d):
+                    d["backoff_step"] = 0
+                    d["holds"].pop("backoff", None)
+                    self._new_episode(d)
+                self.store.commit(mut)
+                self._enter("ok", by_tap=True)
+                if self.on_token is not None:
+                    await self.on_token(token)
+                return
+            if res == "cred_changed":
+                self.token = None
+                self.store.commit(lambda d: d.__setitem__("pending", None))
+                self._spawn(self.poll())
+                return
+            if self.wall() >= until:
+                self.token = None
+                await self._save_failed()
+                return
+            self._set(state="finishing", last_error="save_pending")
+            self.lock.release()
+            try:
+                await asyncio.sleep(delay)
+            finally:
+                await self.lock.acquire()
+            delay = min(delay * 2, 60)
+
+    def _fp_key(self):
+        key = self.store.data.get("fp_key")
+        if not key:
+            key = _rand.token_hex(32)
+            self.store.commit(lambda d: d.__setitem__("fp_key", key))
+        return key
+
+    async def _save_failed(self):
+        """save_until passed with no confirmed write: one signed_out push (occurrence in the marker first)."""
+        occ = _rand.token_hex(8)
+
+        def mark(d):
+            if d.get("pending") is not None:
+                d["pending"]["occurrence_id"] = d["pending"].get("occurrence_id") or occ
+        self.store.commit(mark)
+        occ = (self.store.data.get("pending") or {}).get("occurrence_id") or occ
+        if self.on_signed_out is not None:
+            await self.on_signed_out()
+        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="save_failed", occurrence_id=occ)
+        if self.notify is not None:
+            self.notify("signed_out", occ, self.cred_mac[:12], None)
+        self.store.commit(lambda d: d.__setitem__("pending", None))
+
+    async def _reconcile_pending(self, cred_rev):
+        """A restart with a pending marker (R11-1). True when the state is settled here."""
+        marker = self.store.data["pending"]
+        if marker.get("cred_rev") != cred_rev or marker.get("name") != self.record_name:
+            self.store.commit(lambda d: d.__setitem__("pending", None))
+            return False
+        try:
+            rec = await asyncio.to_thread(self.vault.record, marker["name"])
+        except _vault.Unsupported:
+            self.unavailable = True
+            return True
+        rev = rec.rev or 0
+        if rec.value and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"]))
+                          or rev > marker["rev"]):
+            self.store.commit(lambda d: d.__setitem__("pending", None))
+            self._set(state="ok", last_error="", rev=rev)
+            await self._resume_or_gate(reason="signed_out")
+            return True
+        await self._save_failed()
+        return True
+
+    def _fp_matches(self, value, fp):
+        try:
+            tok = json.loads(value).get("refresh_token") or ""
+        except (ValueError, AttributeError):
+            return False
+        return hmac.compare_digest(fingerprint(self._fp_key(), tok), fp)
+
+    async def close(self):
+        for t in list(self.tasks):
+            t.cancel()
+        await self._drop_attempt()

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bdh-connector-smarthq"
+version = "0.1.0b1"
+description = "Black Diamond Hub connector: GE SmartHQ laundry machines (read-only) with laundry-done alerts"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "bdh-sdk>=0.68.0,<1",
+    "gehomesdk==2026.12.0",
+    "websockets==15.0.1",
+    "aiohttp==3.14.5",
+    "beautifulsoup4>=4.12",
+    "yarl>=1.9",
+]
+
+[project.urls]
+Source = "https://github.com/blackdiamondhub/bdh-connector-smarthq"
+
+[project.entry-points."blackdiamondhub.plugins"]
+smarthq = "smarthq.plugin:spec"
+
+[tool.setuptools.packages.find]
+include = ["smarthq", "smarthq.*"]
+
+[tool.setuptools.package-data]
+smarthq = ["tests/fixtures/*.json"]

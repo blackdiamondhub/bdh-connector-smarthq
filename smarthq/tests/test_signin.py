@@ -1,0 +1,371 @@
+"""Sign-in against a fake GE (plan v16.3 §1.4, §1.7, §1.8.1, §1.8.6): request counts, limits, holds,
+challenges, the fenced token save and restart reconcile. No test talks to the real GE."""
+import asyncio
+import json
+import logging
+import os
+import tempfile
+import time
+import unittest
+
+from smarthq.connector import guard
+from smarthq.connector import signin as si
+from smarthq.connector.store import Store
+from smarthq.tests import fakege as fg
+
+
+class Capture(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+
+
+class Base(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.srv = await fg.Server().start()
+        self.fake = self.srv.fake
+        self.tmp = tempfile.mkdtemp()
+        self.store = Store(os.path.join(self.tmp, "smarthq.json"))
+        self.vault = fg.FakeVault()
+        self.pushes, self.tokens = [], []
+        self.cap = Capture()
+        logging.getLogger().addHandler(self.cap)
+        self.old_level = logging.getLogger().level
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    async def asyncTearDown(self):
+        for a in getattr(self, "accounts", []):
+            await a.close()
+        await self.srv.stop()
+        logging.getLogger().removeHandler(self.cap)
+        logging.getLogger().setLevel(self.old_level)
+        blob = "\n".join(self.cap.lines)
+        stored = ""
+        if os.path.exists(self.store.path):
+            with open(self.store.path, encoding="utf-8") as f:
+                stored = f.read()
+        for s in fg.SECRETS:
+            self.assertNotIn(s, blob, "secret in the logs")
+            self.assertNotIn(s, stored, "secret in the local store")
+
+    def account(self):
+        async def on_token(tok):
+            self.tokens.append(tok)
+
+        a = si.Account(self.store, self.vault, session_kw=self.srv.session_kw(), on_token=on_token,
+                       notify=lambda *args: self.pushes.append(args))
+        self.accounts = getattr(self, "accounts", []) + [a]
+        return a
+
+    def ge_requests(self):
+        return len(self.fake.seen)
+
+    def account_paths(self):
+        return [p for _, p in self.fake.seen if p.startswith("/account/")]
+
+    def forget_passwords(self):
+        self.store.commit(lambda d: d["limits"].__setitem__("passwords", []))
+
+    async def mfa_ready(self):
+        """Started, stopped at GE's two-step page, and the 10-minute password gap waived."""
+        a = self.account()
+        await a.start()
+        self.assertEqual(a.state(), "needs_mfa")
+        self.forget_passwords()
+        return a
+
+    def challenge(self, a):
+        st = a.account_state("c1")
+        self.assertTrue(st.challenge)
+        return st
+
+    async def tap(self, a, action, code=None, challenge=None, within=20):
+        ch = challenge or self.challenge(a).challenge
+        return await a.accept(ch, "c1", time.monotonic() + within, action, code)
+
+    async def finished(self, a):
+        if a.finish_task is not None:
+            await a.finish_task
+
+
+class AutomaticTests(Base):
+    async def test_start_stops_at_two_step_without_asking_for_a_code(self):
+        a = await self.mfa_ready()
+        self.assertEqual(self.account_paths(), [], "no /account request may leave on the automatic path")
+        self.assertEqual(len(self.fake.posts("/oauth2/g_authenticate")), 1)
+        self.assertEqual(a.acct.get("mfa_reason"), "first")
+        self.assertEqual(self.pushes, [], "a first sign-in isn't a signed-out push")
+
+    async def test_no_two_step_signs_in_and_saves_fenced(self):
+        self.fake.mfa = False
+        a = self.account()
+        await a.start()
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+        (name, rev, cred_rev), = self.vault.writes
+        self.assertTrue(name.startswith("session_"))
+        self.assertEqual((rev, cred_rev), (1, "c1"))
+        self.assertEqual(self.account_paths(), [])
+
+    async def test_restart_resumes_from_the_vault_with_zero_ge_requests(self):
+        self.fake.mfa = False
+        await self.account().start()
+        before = self.ge_requests()
+        b = self.account()
+        await b.start()
+        self.assertEqual(b.state(), "ok")
+        self.assertEqual(self.ge_requests(), before)
+        self.assertEqual(self.tokens[-1], "RT-SECRET-1")
+
+    async def test_old_hub_stops_before_any_request(self):
+        self.vault = fg.FakeVault(fenced=False)
+        a = self.account()
+        await a.start()
+        self.assertTrue(a.unavailable)
+        self.assertEqual(self.ge_requests(), 0)
+        self.assertEqual(a.account_state("c1").state, "starting")
+        self.assertEqual((await a.accept("x" * 32, "c1", time.monotonic() + 20, "mfa_send")).outcome, "stale")
+        self.assertEqual(self.ge_requests(), 0)
+
+    async def test_daily_password_budget_stops_the_gate(self):
+        now = time.time()
+        self.store.commit(lambda d: d["limits"].__setitem__("passwords", [now - 7200, now - 5000, now - 4000]))
+        a = self.account()
+        await a.start()
+        self.assertEqual(self.ge_requests(), 0)
+
+    async def test_wrong_password(self):
+        self.fake.auth = "bad"
+        a = self.account()
+        await a.start()
+        self.assertIn(a.state(), ("bad_credentials", "refused"))
+        self.assertEqual(self.account_paths(), [])
+        self.assertEqual(len(self.pushes), 1, "one push for the new occurrence")
+
+
+class SendTests(Base):
+    async def test_send_right_after_automatic_sign_in_is_too_soon(self):
+        a = self.account()
+        await a.start()
+        before = self.ge_requests()
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "too_soon")
+        self.assertGreater(res.retry_at, time.time() + 500)
+        self.assertEqual(self.ge_requests(), before)
+
+    async def test_send_then_verify_then_saved(self):
+        a = await self.mfa_ready()
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "sent")
+        self.assertEqual(self.fake.count(guard.CHOOSER_PATH), 1)
+        self.assertEqual(len(self.fake.posts(guard.SEND_A_PATH)), 1)
+        self.assertEqual(self.fake.posts(guard.SEND_B_PATH + "?emailType=MFA_VERIFICATION"),
+                         [guard.SEND_B_PATH + "?emailType=MFA_VERIFICATION"])
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.mfa_stage), ("needs_mfa", "code"))
+        self.assertGreater(st.resend_at, time.time())
+
+        res = await self.tap(a, "mfa_verify", code="999-999")
+        self.assertEqual(res.outcome, "wrong_code")
+        self.assertEqual(a.account_state("c1").tries_left, 1)
+
+        res = await self.tap(a, "mfa_verify", code=" 123 456 ")
+        self.assertEqual(res.outcome, "finishing")
+        await self.finished(a)
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+        self.assertEqual(len(self.fake.posts(guard.VERIFY_PATH)), 2)
+        self.assertEqual(self.vault.writes[-1][1:], (1, "c1"))
+        self.assertIsNone(self.store.data["pending"])
+
+    async def test_a_challenge_is_spent_by_one_tap(self):
+        a = await self.mfa_ready()
+        ch = self.challenge(a).challenge
+        other = a.account_state("c1").challenge
+        self.assertEqual(ch, other, "another tab reading the card doesn't void the challenge")
+        self.assertEqual((await self.tap(a, "mfa_send", challenge=ch)).outcome, "sent")
+        n = self.ge_requests()
+        self.assertEqual((await self.tap(a, "mfa_send", challenge=ch)).outcome, "stale")
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_wrong_cred_rev_and_bad_format_send_nothing(self):
+        a = await self.mfa_ready()
+        n = self.ge_requests()
+        ch = self.challenge(a).challenge
+        self.assertEqual((await a.accept(ch, "c0", time.monotonic() + 20, "mfa_send")).outcome, "stale")
+        self.assertEqual((await self.tap(a, "mfa_verify", code="12345")).outcome, "bad_format")
+        self.assertEqual((await self.tap(a, "mfa_send", within=-1)).outcome, "stale")
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_verify_without_a_send_is_stale(self):
+        a = await self.mfa_ready()
+        n = self.ge_requests()
+        st = a.account_state("c1")
+        self.assertEqual(st.mfa_stage, "send")
+        self.assertEqual((await self.tap(a, "mfa_verify", code=fg.GOOD)).outcome, "stale")
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_resend_waits_a_minute(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        n = self.ge_requests()
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "too_soon")
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_resend_reuses_the_attempt_no_new_password(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.store.commit(lambda d: d["account"]["episode"].__setitem__("resend_at", 0))
+        pw = len(self.fake.posts("/oauth2/g_authenticate"))
+        self.assertEqual((await self.tap(a, "mfa_send")).outcome, "sent")
+        self.assertEqual(len(self.fake.posts("/oauth2/g_authenticate")), pw)
+        self.assertEqual(len(self.fake.posts(guard.SEND_A_PATH)), 2)
+
+    async def test_three_sends_per_episode(self):
+        a = await self.mfa_ready()
+        self.store.commit(lambda d: d["account"].__setitem__("episode", {"sends": 3, "codes": 0, "resend_at": 0}))
+        n = self.ge_requests()
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "too_many")
+        self.assertIsNotNone(res.retry_at)
+        self.assertEqual(self.ge_requests(), n)
+        # The hold is persisted: a restart still refuses.
+        b = self.account()
+        b.email, b.password = a.email, a.password
+        self.assertEqual((await b.accept("x", "c1", time.monotonic() + 20, "mfa_send")).outcome, "stale")
+        self.assertTrue(self.store.data["holds"].get("too_many"))
+
+    async def test_daily_password_budget_on_tap(self):
+        a = await self.mfa_ready()
+        now = time.time()
+        self.store.commit(lambda d: d["limits"].__setitem__("passwords", [now - 7200, now - 5000, now - 4000]))
+        n = self.ge_requests()
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "daily_limit")
+        self.assertAlmostEqual(res.retry_at, now - 7200 + 86400, delta=2)
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_ge_429_on_send_holds_busy_and_never_retries(self):
+        a = await self.mfa_ready()
+        self.fake.b = "429"
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "busy")
+        self.assertGreater(res.retry_at, time.time() + 50)
+        self.assertEqual(len(self.fake.posts(guard.SEND_B_PATH + "?emailType=MFA_VERIFICATION")), 1)
+        n = self.ge_requests()
+        self.assertEqual((await self.tap(a, "mfa_send")).outcome, "busy")
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_lost_answer_after_b_counts_and_opens_the_code_stage(self):
+        a = await self.mfa_ready()
+        self.fake.b = "slow"
+        res = await self.tap(a, "mfa_send", within=2.5)
+        self.assertEqual(res.outcome, "no_answer")
+        self.assertEqual(a._episode()["sends"], 1, "the debit stands")
+        self.assertEqual(len(self.store.data["limits"]["sends"]), 1)
+        self.assertEqual(a.acct.get("last_error"), "no_answer")
+
+    async def test_a_failure_sends_no_b_and_debits_nothing(self):
+        a = await self.mfa_ready()
+        self.fake.a = "500"
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "send_failed")
+        self.assertEqual(self.fake.posts(guard.SEND_B_PATH + "?emailType=MFA_VERIFICATION"), [])
+        self.assertEqual(self.store.data["limits"]["sends"], [])
+
+    async def test_ge_lock_page(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.fake.c = "locked"
+        res = await self.tap(a, "mfa_verify", code=fg.GOOD)
+        self.assertEqual(res.outcome, "locked")
+        self.assertEqual(a.state(), "mfa_locked")
+        self.assertTrue(self.store.data["holds"].get("locked"))
+        n = self.ge_requests()
+        self.assertEqual(a.account_state("c1").challenge, "", "no challenge while GE's lock holds")
+        res = await a.accept("0" * 32, "c1", time.monotonic() + 20, "mfa_send")
+        self.assertEqual(res.outcome, "stale")
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_two_wrong_codes_end_the_episode(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.assertEqual((await self.tap(a, "mfa_verify", code="999999")).outcome, "wrong_code")
+        res = await self.tap(a, "mfa_verify", code="999999")
+        self.assertEqual(res.outcome, "too_many")
+        self.assertIsNotNone(res.retry_at)
+        n = self.ge_requests()
+        self.assertEqual((await self.tap(a, "mfa_send")).outcome, "too_many")
+        self.assertEqual(self.ge_requests(), n)
+
+
+class FinishTests(Base):
+    async def test_credentials_change_before_the_save(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.cred_rev = "c2"  # an admin saved new credentials meanwhile
+        res = await self.tap(a, "mfa_verify", code=fg.GOOD)
+        self.assertEqual(res.outcome, "finishing")
+        await self.finished(a)
+        self.assertNotEqual(a.state(), "ok")
+        self.assertEqual(self.tokens, [])
+        self.assertEqual(self.vault.data, {})
+        self.assertIsNone(self.store.data["pending"])
+
+    async def test_pending_marker_reconciles_on_restart(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 99  # the hub never confirms the write
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await asyncio.sleep(0.2)
+        self.assertEqual(a.state(), "finishing")
+        marker = self.store.data["pending"]
+        self.assertEqual((marker["rev"], marker["cred_rev"]), (1, "c1"))
+        a.finish_task.cancel()
+        # The write did land after all (the reply was lost): a restart finds it and resumes, no GE request.
+        self.vault.fail_writes = 0
+        self.vault.data[marker["name"]] = json.dumps({"cred_mac": a.cred_mac, "refresh_token": "RT-SECRET-1",
+                                                      "saved_at": 1})
+        self.vault.revs[marker["name"]] = 1
+        n = self.ge_requests()
+        b = self.account()
+        await b.start()
+        self.assertEqual(b.state(), "ok")
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual(self.ge_requests(), n)
+        self.assertEqual(self.pushes, [])
+
+    async def test_pending_marker_without_the_write_is_signed_out_once(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 99
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await asyncio.sleep(0.2)
+        a.finish_task.cancel()
+        self.vault.fail_writes = 0
+        n = self.ge_requests()
+        b = self.account()
+        await b.start()
+        self.assertEqual((b.state(), b.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
+        self.assertEqual(len([p for p in self.pushes if p[0] == "signed_out"]), 1)
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_revoked_token_runs_one_gated_password_sign_in(self):
+        self.fake.mfa = False
+        a = self.account()
+        await a.start()
+        self.forget_passwords()
+        self.fake.mfa = True
+        await a.revoked()
+        self.assertEqual((a.state(), a.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
+        self.assertEqual(self.account_paths(), [])
+        self.assertEqual(len([p for p in self.pushes if p[0] == "signed_out"]), 1)
+        self.assertEqual(a.acct.get("dead_rev"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
