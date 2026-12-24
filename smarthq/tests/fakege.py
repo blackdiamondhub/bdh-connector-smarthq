@@ -52,6 +52,9 @@ CODE_PAGE = """<html><body><form id="codeForm" method="post" action="/account/ac
 
 
 def make_certs(tmp):
+    pre = os.environ.get("SMARTHQ_TEST_CERTS")  # images without cryptography (the runtime) get them made outside
+    if pre:
+        return os.path.join(pre, "c.pem"), os.path.join(pre, "k.pem")
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
