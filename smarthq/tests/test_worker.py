@@ -3,6 +3,7 @@ produced it (review item 6)."""
 import asyncio
 import os
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -96,6 +97,45 @@ class InventoryFenceTests(WorkerBase):
         self.assertEqual(self.store.data["inventory_account"], ACCT_B)
         await self.w._register_all()
         self.assertEqual([s for s, _ in self.ap.registered], [SER_B])
+
+    async def test_a_switch_mid_registration_stops_the_rest(self):
+        # Review round 2, item 6: each registration is awaited; the account can change between them.
+        self.w.account.cred_mac = ACCT_A
+        self.ap.bind(SER_A, "SC000003N")
+        await self.w._refresh_bindings()
+        await self.w.handle(("conn", 1, ACCT_A))
+        await self.w.handle(("list", 1, [item(MAC_A, "Left"), item("D828C9000003", "Right")]))
+        await self.w.handle(("snapshot", 1, MAC_A, snap(serial=SER_A)))
+        await self.w.handle(("snapshot", 1, "D828C9000003", snap(serial="SC000003N")))
+        self.assertEqual(sorted(self.w._account_machines()), sorted([SER_A, "SC000003N"]))
+        entered, release = threading.Event(), threading.Event()
+        real = self.ap.register
+
+        def paused(*args):
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+            return real(*args)
+        self.ap.register = paused
+        task = asyncio.ensure_future(self.w._register_all())
+        await asyncio.to_thread(entered.wait, 5)
+        self.w.account.cred_mac = ACCT_B                 # a Settings save to account B lands meanwhile
+        release.set()
+        await asyncio.wait_for(task, 5)
+        self.assertEqual(len(self.ap.registered), 1, "the first was already in flight; nothing after it")
+
+    async def test_a_same_account_registration_is_not_stopped(self):
+        self.w.account.cred_mac = ACCT_A
+        self.ap.bind(SER_A, "SC000003N")
+        await self.w._refresh_bindings()
+        await self.w.handle(("conn", 1, ACCT_A))
+        await self.w.handle(("list", 1, [item(MAC_A, "Left"), item("D828C9000003", "Right")]))
+        await self.w.handle(("snapshot", 1, MAC_A, snap(serial=SER_A)))
+        await self.w.handle(("snapshot", 1, "D828C9000003", snap(serial="SC000003N")))
+        await self.w.handle(("gap", 1))
+        await self.w.handle(("conn", 2, ACCT_A))         # a reconnect, same account
+        await self.w._register_all()
+        self.assertEqual(sorted(s for s, _ in self.ap.registered), sorted([SER_A, "SC000003N"]))
 
     async def test_a_list_from_a_previous_accounts_connection_is_ignored(self):
         self.w.account.cred_mac = ACCT_B

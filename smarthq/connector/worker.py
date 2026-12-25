@@ -358,13 +358,23 @@ class Worker:
                 texts.machine_name(m.serial)
         return out
 
+    def _epoch(self):
+        """Which account the inventory and the credentials belong to right now."""
+        return (self.account.cred_mac, self.inv_account, self.account.fence())
+
     async def _register_all(self):
         if not self._inventory_current():
             return
+        # Each registration is awaited, and the account can change meanwhile (review round 2, item 6): the
+        # epoch is captured once and checked again before every dispatch.
+        epoch = self._epoch()
         names = self._names()
         for m in list(self.engine.machines.values()):
             if not m.serial or not m.kind or m.serial in self.engine.removed:
                 continue
+            if self._epoch() != epoch or not self._inventory_current():
+                log.info("registration stopped: the account changed")
+                return
             identity = {"brand": "GE", "serial": m.serial}
             model = d.ascii_erd(m.values.get(d.MODEL))
             if model:
