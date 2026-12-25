@@ -167,6 +167,10 @@ class Worker:
                 # the in-memory access token instead of rotating again (lead ruling b).
                 client._access_token = prev._access_token
                 client._token_expiration_time = prev._token_expiration_time
+            elif (held := self.account.access_for(token)) is not None:
+                # The first client after a sign-in starts on that grant's access token (memory only, review r4
+                # item 1): if the token couldn't be saved, it runs on this session instead of looking expired.
+                client._access_token, client._token_expiration_time = held
             if prev is not None and prev.account == client.account:
                 # GE's hold on refreshing outlives the client (review r3 item 3).
                 client.next_refresh_at, client.refresh_step = prev.next_refresh_at, prev.refresh_step

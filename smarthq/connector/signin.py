@@ -16,6 +16,7 @@ Every debit is committed to the local store before the request it pays for. Code
 never logged, stored locally or returned.
 """
 import asyncio
+import datetime
 import hashlib
 import hmac
 import json
@@ -200,6 +201,7 @@ class Account:
         self.retry_reason, self.retry_allow = None, None   # the deferred automatic sign-in's reason and states
         self.retry_resume = None            # "resume" | "pending": a session-record read failed; read it again
         self.signin_unsaved = None          # (token, cred_rev, cred_gen): an automatic sign-in's unsaved token
+        self.session_access = None          # (refresh, access, expiry) from GE's last grant: memory only
         self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
         self.unsaved_since = None           # monotonic: when that write first failed
         self.expired_out = False            # that put the account in the signed-out state (ruling 3)
@@ -411,9 +413,26 @@ class Account:
             d["pending"] = None
         self.store.commit(mut)
 
+    def _hold_access(self, tok):
+        """Keep a sign-in grant's access token and expiry in memory for the worker's first client (review r4
+        item 1), so a token that can't be saved yet still runs on the session GE gave. Never persisted."""
+        tok = tok if isinstance(tok, dict) else {}
+        at, rt, exp = tok.get("access_token"), tok.get("refresh_token"), tok.get("expires_in")
+        if isinstance(at, str) and at and isinstance(rt, str) and rt and isinstance(exp, (int, float)) and exp > 0:
+            # gehomesdk's own margin (expires_in - 120 s), so the client treats it exactly like one it fetched.
+            self.session_access = (rt, at, datetime.datetime.now() + datetime.timedelta(seconds=exp - 120))
+        else:
+            self.session_access = None
+
+    def access_for(self, token):
+        """(access_token, expiry) from the grant that produced ``token``, or None."""
+        held = self.session_access
+        return (held[1], held[2]) if held is not None and held[0] == token else None
+
     async def _drop_everything(self):
         self.cred_gen += 1
         self.token = None
+        self.session_access = None
         self.signin_unsaved = self.retry_resume = None
         self._clear_unsaved()
         self._drop_challenges()
@@ -477,6 +496,7 @@ class Account:
         """GE refused the refresh token (§1.8.3): one gated password sign-in, never a code."""
         async with self.lock:
             self.token = None
+            self.session_access = None
             self._clear_unsaved()
             self._set(dead_rev=self.acct.get("rev") or 0)
             if self.on_signed_out is not None:
@@ -678,6 +698,7 @@ class Account:
             if not token:
                 self._failed_gate("refused")
                 return
+            self._hold_access(res.token)
             cred_rev = self.acct.get("cred_rev") or ""
             saved = await self._signed_in(token, cred_rev, by_tap=False)
             if saved == "failed":
@@ -1028,6 +1049,7 @@ class Account:
                 token = (res.token or {}).get("refresh_token")
                 if not token:
                     return None, ap.AccountResult("rejected")
+                self._hold_access(res.token)
                 self._finish_later(token=token)
                 return None, ap.AccountResult("finishing")
             if permits.chooser != "used" or not permits.chooser_valid:
@@ -1331,6 +1353,7 @@ class Account:
                         auth_code = await _handle_response(att.session, resp)
                 tok = await asyncio.wait_for(async_exchange_authorization_code(att.session, auth_code),
                                              EXCHANGE_TIMEOUT_S)
+                self._hold_access(tok)
                 return tok.get("refresh_token"), False
             except guard.Refused as exc:
                 if exc.reason in ("needs_terms", "needs_consent"):

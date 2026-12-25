@@ -115,6 +115,7 @@ class FakeGE:
         self.state = None      # the state from the last /oauth2/auth
         self.refresh = []      # queued replies to refresh-token grants: 200 | 429 | 500 | 503 | 400 | "400other" | 401 | "slow" | "no_token"
         self.wss = []          # queued replies to /v1/websocket: 200 | any status
+        self.ws_auth = []      # the Authorization header of each /v1/websocket read (compared, never printed)
         self.seen = []
         self.bodies = []
         app = web.Application()
@@ -191,6 +192,7 @@ class FakeGE:
             return web.json_response({"access_token": "AT-SECRET-1", "refresh_token": "RT-SECRET-1",
                                       "expires_in": 3600, "token_type": "Bearer"})
         if p == "/v1/websocket":
+            self.ws_auth.append(request.headers.get("Authorization", ""))
             r = self.wss.pop(0) if self.wss else 200
             if r != 200:
                 return web.Response(status=r, headers={"Retry-After": "9"}, text="no")

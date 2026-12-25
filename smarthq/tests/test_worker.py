@@ -8,10 +8,13 @@ import unittest
 from types import SimpleNamespace
 
 from bdh_sdk import appliances as real_ap
+from smarthq.connector import client as cl
+from smarthq.connector import signin as si
 from smarthq.connector.store import Store
 from smarthq.connector.worker import Worker
 from smarthq.tests import fakege as fg
 from smarthq.tests.test_engine import item, snap
+from smarthq.tests.test_signin import Base as SigninBase
 
 MAC_A, MAC_B = "D828C9000001", "D828C9000002"
 SER_A, SER_B = "SA000001N", "SB000002N"
@@ -242,3 +245,70 @@ class RestartFenceTests(unittest.IsolatedAsyncioTestCase):
         w2 = await self.worker(fg.FakeVault(password="another-pw"))
         w3 = await self.worker(fg.FakeVault())
         self.assertNotIn(w3.account.fence(), (epoch, w2.account.fence()), "an old generation never matches again")
+
+class ParkedClient(cl.ReadOnlyClient):
+    """The real client up to the websocket itself (the fake GE has no socket): credentials, then parked."""
+
+    runs = []
+
+    async def async_run_client(self):
+        ParkedClient.runs.append(self.access_valid())
+        await asyncio.Event().wait()
+
+
+class FirstSignInWorkerTests(SigninBase):
+    """Review r4 item 1: a tapped sign-in whose token misses its save deadline runs the real worker on the
+    access token GE's exchange gave (memory only): it connects, nothing is refreshed and nothing is pushed
+    while that access token is good."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        ParkedClient.runs = []
+        old = si.SAVE_S, si.ROTATE_RETRY_S
+        si.SAVE_S, si.ROTATE_RETRY_S = 0.3, 3600
+        self.addCleanup(lambda: (setattr(si, "SAVE_S", old[0]), setattr(si, "ROTATE_RETRY_S", old[1])))
+        self.w = Worker(store=self.store, vault=self.vault, appliances=FakeAp(),
+                        session_kw=self.srv.session_kw(), client_cls=ParkedClient)
+        self.w.loop, self.w.queue = asyncio.get_running_loop(), asyncio.Queue()
+        self.w.account.notify = lambda *args: self.pushes.append(args)
+
+    async def asyncTearDown(self):
+        await self.w.stop()
+        self.w.io.shutdown(wait=False)
+        await super().asyncTearDown()
+
+    def grants(self):
+        return [b for p, b in self.fake.bodies if p == "/oauth2/token" and b.get("grant_type") == "refresh_token"]
+
+    async def test_an_unsaved_first_sign_in_runs_on_the_exchanged_access_token(self):
+        a = self.w.account
+        await a.start()
+        self.assertEqual(a.state(), "needs_mfa")
+        self.forget_passwords()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 10 ** 6                 # the hub can't save the token
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        for _ in range(100):
+            if ParkedClient.runs:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(ParkedClient.runs, [True], "the worker's client connected on a valid access token")
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(a.account_state("c1").last_error, "save_pending")
+        self.assertEqual(len(self.fake.ws_auth), 1)
+        self.assertTrue(self.fake.ws_auth[0] == "Bearer AT-SECRET-1", "the exchange's access token, not a new one")
+        self.assertEqual(self.grants(), [], "no refresh while the token is unsaved and its access token is good")
+        self.assertEqual(self.pushes, [], "no push")
+        self.assertFalse(a.unsaved_expired)
+        self.assertIsNotNone(self.store.data["pending"])
+        # Never persisted: the store holds no access token (the teardown checks every secret too).
+        with open(self.store.path, encoding="utf-8") as f:
+            self.assertNotIn("access", f.read())
+
+    async def test_the_held_access_token_is_only_for_its_own_refresh_token(self):
+        a = self.w.account
+        a._hold_access({"access_token": "AT-SECRET-1", "refresh_token": "RT-SECRET-1", "expires_in": 3600})
+        self.assertIsNotNone(a.access_for("RT-SECRET-1"))
+        self.assertIsNone(a.access_for("RT-SECRET-2"))
+        a._hold_access({"refresh_token": "RT-SECRET-1"})
+        self.assertIsNone(a.access_for("RT-SECRET-1"))
