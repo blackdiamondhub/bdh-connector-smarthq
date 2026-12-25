@@ -896,6 +896,10 @@ class Account:
         if self.save_lost():
             # Review r4 item 2: the background writer owns recovery; nothing to tap, so no challenge.
             return ap.AccountState("needs_mfa", email=email, mfa_reason="signed_out", last_error=SAVE_LOST_ERROR)
+        if state != "ok" and last_error == SAVE_LOST_ERROR:
+            # save_failed off the signed-in card means save_lost only (lead ruling, no SDK state for it): a
+            # card that can be tapped never carries it, whatever the store says.
+            last_error = kw["last_error"] = ""
         if acct.get("retry_at"):
             kw["retry_at"] = acct["retry_at"]
         if state == "ok":

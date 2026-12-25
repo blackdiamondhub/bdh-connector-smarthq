@@ -427,6 +427,25 @@ class GateTests(RefreshBase):
         self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
 
+    async def test_a_card_with_a_challenge_never_carries_save_failed(self):
+        # Lead ruling: save_lost is encoded as needs_mfa + signed_out + save_failed with no challenge, so an
+        # ordinary (tappable) card must never carry save_failed, whatever the store holds.
+        a = await self.signed_in()
+        for state in ("needs_mfa", "needs_terms", "needs_consent", "mfa_locked", "bad_credentials", "refused"):
+            for reason in ("signed_out", "first"):
+                with self.subTest(state=state, reason=reason):
+                    a._set(state=state, mfa_reason=reason, last_error="save_failed")
+                    st = a.account_state("c1")
+                    if st.challenge:
+                        self.assertNotEqual(st.last_error, "save_failed")
+                    if st.last_error == "save_failed":
+                        self.assertEqual((st.state, st.mfa_reason, st.challenge, st.mfa_stage),
+                                         ("needs_mfa", "signed_out", "", ""))
+        a._set(state="needs_mfa", mfa_reason="signed_out", last_error="")
+        st = a.account_state("c1")
+        self.assertTrue(st.challenge)
+        self.assertEqual(st.last_error, "")
+
     async def test_sign_out_opens_the_gate(self):
         a = await self.signed_in()
         self.vault.fail_writes = 10 ** 6
