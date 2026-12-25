@@ -146,6 +146,7 @@ class Outbox:
         self.fault_current = fault_current or (lambda serial, fault_id: True)
         self.lock = threading.Lock()
         self._no_speech_logged = 0
+        self._settle_in_flight()
 
     # -- settings ----------------------------------------------------------------------------------------
     # Two kinds of read. When an event happens, what to save follows the hub's value, else the last value it
@@ -324,10 +325,12 @@ class Outbox:
         self.drop(lambda i: i.get("account") != cur, "account changed")
 
     # -- the pop-up ------------------------------------------------------------------------------------------
+    # A pop-up row is marked in_flight on disk before the call (like speech is spent): a worker that dies
+    # mid-call leaves it in_flight, which the next worker counts as shown (ambiguous = shown, #592), so it is
+    # never sent twice. It goes back to pending only when the hub is known not to have it (review r9 item 1).
     def _popup_item(self, item, refs, now):
         """Send a pop-up item, or keep it for the next tick while the hub can't say or is known not to have it."""
-        if now - item["finished_at"] > POPUP_LATE_S:
-            self._remove([item["key"]])
+        if self._popup_late(item, now):
             return
         fence = self._fence(item, refs)
         if fence == "drop":
@@ -341,18 +344,27 @@ class Outbox:
             except Unknown:
                 fence = "hold"
         if fence == "hold":
-            self._update(item["key"], next_at=now + POPUP_RETRY_S)
+            self._update(item["key"], next_at=self.wall() + POPUP_RETRY_S)
             return
-        result = self._popup(item["serial"], item["finished_at"], item["erd_time"], fence, fault=fault,
-                             speech=speech, message=message)
+        result = self._popup(item, fence, fault=fault, speech=speech, message=message)
         if result == "retry":
-            self._update(item["key"], next_at=now + POPUP_RETRY_S, attempts=item["attempts"] + 1)
-        else:
+            # Counted from when it failed, not from when the tick began (review r9 item 2).
+            self._update(item["key"], state="pending", next_at=self.wall() + POPUP_RETRY_S,
+                         attempts=item["attempts"] + 1)
+        elif result != "late":
             self._remove([item["key"]], sent=result == "shown")
 
-    def _popup(self, serial, at, erd_time, name, *, fault, speech, message):
+    def _popup_late(self, item, now):
+        if now - item["finished_at"] > POPUP_LATE_S:
+            self._remove([item["key"]])
+            log.info("pop-up too late: dropped")
+            return True
+        return False
+
+    def _popup(self, item, name, *, fault, speech, message):
         """'shown' (the hub has it, or may have it: never sent twice), 'retry' (the hub is known not to have
-        it) or 'drop' (it can't be built)."""
+        it), 'drop' (it can't be built) or 'late' (it expired during the reads; already removed)."""
+        serial, at, erd_time = item["serial"], item["finished_at"], item["erd_time"]
         quiet, _ = self.hub.quiet()
         night = quiet is not False
         silent = self.hub.silent()
@@ -364,6 +376,10 @@ class Outbox:
             title, tone = texts.DONE_TITLE, ""
             message = texts.popup_done(message, name)
             key = f"done:{serial}:{erd_time}"
+        # The reads above can take seconds: check the age again right before the call (review r9 item 2).
+        if self._popup_late(item, self.wall()):
+            return "late"
+        self._update(item["key"], state="in_flight")
         try:
             self.hub.popup(key=str(key), title=title, body=texts.popup_line(name, at, fault=bool(fault)),
                            message=message, tone=tone, ttl=texts.POPUP_TTL_S, sound=sound, wake=not night,
@@ -377,6 +393,15 @@ class Outbox:
         except Exception as exc:  # the request may have reached the hub: counted as shown (r8 item 3)
             log.info("pop-up may have been shown (%s): not sent again", type(exc).__name__)
         return "shown"
+
+    def _settle_in_flight(self):
+        """At start: a pop-up left in_flight by a worker that died mid-call may have been shown: settle it
+        as sent, never send it again."""
+        keys = [i["key"] for i in self.store.data["outbox"]
+                if i["delivery"] == "popup" and i["state"] == "in_flight"]
+        if keys:
+            self._remove(keys, sent=True)
+            log.info("%d pop-up(s) cut off mid-call by a restart: counted as shown", len(keys))
     # -- the fence -------------------------------------------------------------------------------------------
     def _mine(self):
         try:

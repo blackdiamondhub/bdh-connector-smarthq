@@ -28,6 +28,7 @@ class FakeHub:
         self.settings_down = False  # only fresh settings reads fail; the SDK's cache still answers setting()
         self.popup_fail = 0         # the hub is known not to have it (NotDelivered)
         self.popup_lost = 0         # the hub took it, but the reply was lost
+        self.popup_crash = 0        # the hub took it, then the worker died before the outcome was written
         self.on_call = None         # called with the method name before every broker call
 
     def _up(self, name=""):
@@ -76,6 +77,9 @@ class FakeHub:
             self.popup_fail -= 1
             raise ob.NotDelivered("unavailable")
         self.popups.append(kw)
+        if self.popup_crash:
+            self.popup_crash -= 1
+            raise Crash("worker died after the hub took the pop-up")
         if self.popup_lost:
             self.popup_lost -= 1
             raise TimeoutError("no reply")
@@ -760,6 +764,61 @@ class StrictDispatchTests(Base):
         self.tick_until(self.clock.t + 20)
         self.assertEqual(self.hub.popups, [])
         self.assertEqual(self.store.data["outbox"], [])
+
+
+class PopupInFlightTests(Base):
+    """Review r9: in_flight on disk before the call; age re-checked right before it; retry from failure."""
+
+    def setUp(self):
+        super().setUp()
+        self.hub.settings["announce"] = False
+        self.hub.settings["phone_alerts"] = []
+
+    def test_crash_after_the_hub_took_it_is_not_sent_again(self):
+        self.hub.popup_crash = 1
+        with self.assertRaises(Crash):
+            self.finish()
+        self.assertEqual(len(self.hub.popups), 1)
+        (row,) = Store(self.store.path).data["outbox"]
+        self.assertEqual(row["state"], "in_flight", "marked before the call")
+        self.store = Store(self.store.path)        # restart
+        self.box = self.outbox(self.store)
+        self.tick_until(self.clock.t + ob.POPUP_LATE_S + 60, step=15)
+        self.assertEqual(len(self.hub.popups), 1, "no second push")
+        self.assertEqual(self.store.data["outbox"], [])
+        self.assertIn("popup:done:SA000001N:c1", self.store.data["sent"])
+
+    def test_known_not_delivered_goes_back_to_pending(self):
+        self.hub.popup_fail = 1
+        self.finish()
+        (row,) = self.store.data["outbox"]
+        self.assertEqual((row["state"], row["attempts"]), ("pending", 1))
+
+    def test_expiry_during_a_successful_preference_read_drops_it(self):
+        start = self.clock.t
+        f = fin(at=start - ob.POPUP_LATE_S + 5)
+
+        def slow(name):
+            if name == "setting_strict":
+                self.clock.t += 10                 # the read succeeds, but takes 10 s
+        self.hub.on_call = slow
+        self.box.finish(f)
+        self.hub.on_call = None
+        self.assertEqual(self.hub.popups, [], "expired before the call: not sent")
+        self.assertEqual(self.store.data["outbox"], [])
+        self.assertNotIn("popup:done:SA000001N:c1", self.store.data["sent"])
+
+    def test_retry_counts_from_the_failure(self):
+        self.hub.popup_fail = 1
+
+        def slow(name):
+            if name == "popup":
+                self.clock.t += 8                  # the refused call took 8 s
+        self.hub.on_call = slow
+        self.finish()
+        self.hub.on_call = None
+        (row,) = self.store.data["outbox"]
+        self.assertEqual(row["next_at"], self.clock.t + ob.POPUP_RETRY_S)
 
 
 class TextTests(unittest.TestCase):
