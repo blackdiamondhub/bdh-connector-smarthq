@@ -427,6 +427,49 @@ class GateTests(RefreshBase):
         self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
 
+    async def test_a_restart_after_the_writer_committed_but_before_recovery_resumes_ok(self):
+        # Review r5 item 1: the rotated token is written while save_lost is still on record (recovery hasn't
+        # flipped it to ok yet). A restart in that window reads the vault and resumes on the saved token.
+        a, _ = await self.lost()
+        rev0 = a.acct.get("lost_rev")
+        self.assertIsInstance(rev0, int)
+
+        async def not_yet():
+            return None
+        a._resume_saved = not_yet                      # hold the window open
+        self.vault.fail_writes = 0
+        for _ in range(100):
+            if (a.acct.get("rev") or 0) > rev0:
+                break
+            await asyncio.sleep(0.02)
+        self.assertGreater(a.acct.get("rev"), rev0, "the writer committed")
+        self.assertTrue(a.save_lost(), "still save_lost on record")
+        await a.close()
+        n, pw = self.ge_requests(), self.fake.count("/oauth2/g_authenticate")
+        b = self.account()
+        await b.start()
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", ""))
+        self.assertEqual(b.token, "RT-SECRET-2")
+        self.assertEqual(self.tokens[-1], "RT-SECRET-2")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"], "no signed_out push")
+        self.assertEqual(self.ge_requests(), n)
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw)
+
+    async def test_a_restart_in_save_lost_with_a_failed_vault_read_stays_save_lost(self):
+        a, _ = await self.lost()
+        await a.close()
+        self.vault.fail_records = 1
+        b = self.account()
+        await b.start()
+        self.assertTrue(b.save_lost())
+        self.assertEqual(b.account_state("c1").challenge, "")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
+        await b.poll()                                 # the next poll reads again: not saved, so signed out
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("needs_mfa", ""))
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+
     async def test_a_card_with_a_challenge_never_carries_save_failed(self):
         # Lead ruling: save_lost is encoded as needs_mfa + signed_out + save_failed with no challenge, so an
         # ordinary (tappable) card must never carry save_failed, whatever the store holds.

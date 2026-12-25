@@ -460,8 +460,10 @@ class Account:
     async def _resume_or_gate(self, reason):
         """Use the stored token for these credentials if there is one; else the gate (automatic)."""
         if not self.expired_out and self.state() == "needs_mfa" and self.acct.get("last_error") == SAVE_LOST_ERROR:
-            # save_lost from before a restart: the session it was holding is gone, so nothing will resume it.
-            self._lost_gives_up()
+            # save_lost from before a restart: the session it was holding is gone. The writer may still have
+            # committed the token before recovery flipped the state (review r5 item 1), so the vault decides:
+            # a token written after save_lost began resumes as ok (no push); anything else is signed out.
+            await self._reconcile_lost()
             return
         if self.state() in NO_AUTO:
             return
@@ -487,6 +489,30 @@ class Account:
                 await self.on_token(token)
             return
         await self._auto_signin(reason=reason)
+
+    async def _reconcile_lost(self):
+        try:
+            rec = await asyncio.to_thread(self.vault.record, self.record_name)
+        except _vault.Unsupported:
+            self.unavailable = True
+            log.warning("hub can't fence token writes; stopped")
+            return
+        except Exception as exc:
+            # Still save_lost (nothing to tap); the next poll reads it again.
+            log.info("session record read failed: %s", type(exc).__name__)
+            self.retry_resume = "resume"
+            return
+        token = self._token_from(rec)
+        lost_rev = self.acct.get("lost_rev")
+        if token and isinstance(lost_rev, int) and (rec.rev or 0) > lost_rev:
+            log.info("the token was saved before the restart: laundry alerts resume")
+            self.token = token
+            self._set(rev=rec.rev, lost_rev=None)
+            self._enter("ok")
+            if self.on_token is not None:
+                await self.on_token(token)
+            return
+        self._lost_gives_up()
 
     def _token_from(self, rec):
         if rec is None or not rec.value or not rec.rev or rec.rev <= (self.acct.get("dead_rev") or 0):
@@ -552,7 +578,9 @@ class Account:
             occ = _rand.token_hex(8)
             if self.on_signed_out is not None:
                 await self.on_signed_out()
-            self._set(state="needs_mfa", mfa_reason="signed_out", last_error=SAVE_LOST_ERROR, occurrence_id=occ)
+            # lost_rev: the last saved rev, so a restart can tell a token the writer committed since (r5 item 1).
+            self._set(state="needs_mfa", mfa_reason="signed_out", last_error=SAVE_LOST_ERROR, occurrence_id=occ,
+                      lost_rev=self.acct.get("rev") or 0)
             if self.notify is not None:
                 self.notify("save_lost", occ, self.cred_mac[:12], None)
 
@@ -568,7 +596,7 @@ class Account:
         self.session_access = None
         self._drop_challenges()
         occ = _rand.token_hex(8)
-        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ)
+        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ, lost_rev=None)
         if self.notify is not None:
             self.notify("signed_out", occ, self.cred_mac[:12], None)
 
@@ -578,6 +606,7 @@ class Account:
             if not self.expired_out or self.token is None or self.unsaved is not None:
                 return
             self.expired_out, self.expired_since = False, None
+            self._set(lost_rev=None)
             if self.state() == "needs_mfa" and self.acct.get("mfa_reason") == "signed_out":
                 self._enter("ok")
                 if self.on_token is not None:

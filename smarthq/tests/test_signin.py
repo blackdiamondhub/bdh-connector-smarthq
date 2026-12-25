@@ -717,6 +717,64 @@ class FinishTests(Base):
         self.assertEqual(a.account_state("c1").last_error, "")
         self.assertEqual(self.pushes, [])
 
+    async def first_lost(self, give_up_s=3600):
+        """A first sign-in whose save missed its deadline, then whose access token ran out: save_lost with the
+        pending marker still on record."""
+        for name, value in (("SAVE_S", 0.3), ("ROTATE_RETRY_S", 0.05), ("SAVE_LOST_GIVE_UP_S", give_up_s)):
+            self.addCleanup(setattr, si, name, getattr(si, name))
+            setattr(si, name, value)
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 10 ** 6
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        for _ in range(100):
+            if a.state() == "ok":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(a.unsaved, "RT-SECRET-1")
+        self.assertEqual(a.refresh_gate(False), "blocked")
+        for _ in range(100):
+            if a.save_lost() and self.pushes:
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(a.save_lost())
+        self.assertIsNotNone(self.store.data["pending"])
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
+        return a
+
+    async def test_a_restart_after_a_first_sign_in_save_committed_resumes_ok(self):
+        # Review r5 item 1: the writer commits and clears the marker before recovery flips save_lost to ok.
+        a = await self.first_lost()
+
+        async def not_yet():
+            return None
+        a._resume_saved = not_yet
+        self.vault.fail_writes = 0
+        for _ in range(100):
+            if self.store.data["pending"] is None:
+                break
+            await asyncio.sleep(0.02)
+        self.assertIsNone(self.store.data["pending"], "committed and cleared")
+        self.assertTrue(a.save_lost())
+        await a.close()
+        n = self.ge_requests()
+        b = self.account()
+        await b.start()
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", ""))
+        self.assertEqual(b.token, "RT-SECRET-1")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_a_restart_in_first_sign_in_save_lost_signs_out_once(self):
+        a = await self.first_lost()
+        await a.close()
+        b = self.account()
+        await b.start()
+        self.assertEqual((b.state(), b.acct.get("last_error")), ("needs_mfa", ""))
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertIsNone(self.store.data["pending"])
+
     async def test_revoked_token_runs_one_gated_password_sign_in(self):
         self.fake.mfa = False
         a = self.account()
