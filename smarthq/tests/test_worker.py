@@ -261,6 +261,30 @@ class RestartFenceTests(unittest.IsolatedAsyncioTestCase):
         w3 = await self.worker(fg.FakeVault())
         self.assertNotIn(w3.account.fence(), (epoch, w2.account.fence()), "an old generation never matches again")
 
+class PushIntentRestartTests(RestartFenceTests):
+    """Review r6 item 2 through the real worker and outbox: a push-implying state committed with its intent,
+    then a restart before the outbox write: the next worker queues exactly one item and clears the intent."""
+
+    async def test_a_restart_before_the_outbox_write_queues_one_push(self):
+        self.hub.settings["phone_alerts"] = ["signin"]
+        w1 = await self.worker(fg.FakeVault())
+        mac = w1.account.cred_mac[:12]
+        await asyncio.get_running_loop().run_in_executor(w1.io, lambda: None)
+        w1.store.commit(lambda d: (d["outbox"].clear(), d["sent"].clear()))   # whatever its start queued
+        w1.account.notify = lambda *args: None           # the process dies before the outbox write
+        w1.account._enter("needs_mfa", reason="signed_out")
+        occ = w1.store.data["account"]["occurrence_id"]
+        self.assertEqual(w1.store.data["account"]["push"]["occurrence_id"], occ)
+        self.assertEqual(w1.store.data["outbox"], [])
+        for _ in range(2):                               # two restarts: one item, never two
+            w = await self.worker(fg.FakeVault())
+            await asyncio.get_running_loop().run_in_executor(w.io, lambda: None)   # drain the io queue
+            self.assertIsNone(w.store.data["account"].get("push"))
+        items = Store(self.path).data["outbox"]
+        self.assertEqual([i["key"] for i in items], [f"signin:signed_out:{mac}:{occ}"])
+        self.assertEqual(items[0]["account"], w.account.fence())
+
+
 class ParkedClient(cl.ReadOnlyClient):
     """The real client up to the websocket itself (the fake GE has no socket): credentials, then parked."""
 

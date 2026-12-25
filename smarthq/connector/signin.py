@@ -245,16 +245,42 @@ class Account:
 
     def _enter(self, state, *, reason="", by_tap=False, last_error="", retry_at=None, extra=None):
         """Enter a state. A state entered without a tap is a new occurrence and pushes once (§1.3, §4.1.3);
-        one an admin's tap caused keeps the current occurrence and sends nothing."""
+        one an admin's tap caused keeps the current occurrence and sends nothing. ``extra``: more account
+        fields that must land in the same write (review r6 item 1)."""
         cur = self.acct
         new_occ = not by_tap and (cur.get("state") != state or cur.get("mfa_reason", "") != reason)
         occ = _rand.token_hex(8) if new_occ else cur.get("occurrence_id") or _rand.token_hex(8)
         push = new_occ and (state in PUSHED or (state == "needs_mfa" and reason == "signed_out"))
+        intent = self._intent("signed_out" if state == "needs_mfa" else state, occ, retry_at) if push else None
+        fields = dict(extra or {})
+        if intent is not None:
+            fields["push"] = intent
         self._set(state=state, mfa_reason=reason, last_error=last_error, retry_at=retry_at, occurrence_id=occ,
-                  **(extra or {}))   # ``extra``: more account fields in the same write (review r6 item 1)
-        if push and self.notify is not None:
-            key_reason = "signed_out" if state == "needs_mfa" else state
-            self.notify(key_reason, occ, self.cred_mac[:12], retry_at)
+                  **fields)
+        self._fire(intent)
+
+    # -- push intents (review r6 item 2) -----------------------------------------------------------------
+    # Every transition that implies a push writes its intent in the same commit as the state. The outbox
+    # takes it (outbox.take_push) in the same commit as the queued item, and start() replays one left over,
+    # so a restart anywhere in between sends exactly one push: the outbox's key (reason + occurrence) makes
+    # a replay of an already-queued or sent intent a no-op.
+    def _intent(self, reason, occ, retry_at=None):
+        return {"reason": reason, "occurrence_id": occ, "cred_mac": self.cred_mac[:12], "retry_at": retry_at}
+
+    def _fire(self, intent):
+        if intent and self.notify is not None:
+            self.notify(intent["reason"], intent["occurrence_id"], intent["cred_mac"], intent.get("retry_at"))
+
+    def replay_push(self):
+        """A push intent committed with its state but not yet taken by the outbox (a restart in between).
+        One for other credentials is dropped: that account's problem is gone with it."""
+        intent = self.acct.get("push")
+        if not intent:
+            return
+        if intent.get("cred_mac") != self.cred_mac[:12]:
+            self._set(push=None)
+            return
+        self._fire(intent)
 
     def _hold(self, kind):
         until = self.store.data["holds"].get(kind) or 0
@@ -312,6 +338,7 @@ class Account:
                 self._set(cred_rev=cred_rev)
             if not self.acct.get("epoch"):
                 self._set(epoch=_rand.token_hex(8))   # a store from before the fence existed
+            self.replay_push()                        # once the fence is known, so the item carries it
             if not self.cred_mac:
                 self._enter("starting")
                 return
@@ -579,10 +606,10 @@ class Account:
             if self.on_signed_out is not None:
                 await self.on_signed_out()
             # lost_rev: the last saved rev, so a restart can tell a token the writer committed since (r5 item 1).
+            intent = self._intent("save_lost", occ)
             self._set(state="needs_mfa", mfa_reason="signed_out", last_error=SAVE_LOST_ERROR, occurrence_id=occ,
-                      lost_rev=self.acct.get("rev") or 0)
-            if self.notify is not None:
-                self.notify("save_lost", occ, self.cred_mac[:12], None)
+                      lost_rev=self.acct.get("rev") or 0, push=intent)
+            self._fire(intent)
 
     def save_lost(self):
         """In save_lost: non-actionable (no challenge, every tap stale)."""
@@ -596,16 +623,17 @@ class Account:
         self.session_access = None
         self._drop_challenges()
         occ = _rand.token_hex(8)
+        intent = self._intent("signed_out", occ)
 
         def mut(d):
-            # The outcome and a first sign-in's pending marker settle in one commit (review r5 item 2): a
-            # restart finds signed_out already pushed and no marker to reconcile, so it never pushes again.
+            # The outcome, its push intent and a first sign-in's pending marker settle in one commit (review r5
+            # item 2, r6 item 2): a restart finds no marker to reconcile and replays the intent if the outbox
+            # hadn't taken it yet, so exactly one push.
             d["account"].update(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ,
-                                lost_rev=None)
+                                lost_rev=None, push=intent)
             d["pending"] = None
         self.store.commit(mut)
-        if self.notify is not None:
-            self.notify("signed_out", occ, self.cred_mac[:12], None)
+        self._fire(intent)
 
     async def _resume_saved(self):
         """The token that was stuck is saved after all: back to ok on it (no grant, no password, no push)."""
@@ -1541,9 +1569,9 @@ class Account:
         occ = (self.store.data.get("pending") or {}).get("occurrence_id") or occ
         if self.on_signed_out is not None:
             await self.on_signed_out()
-        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ)
-        if self.notify is not None:
-            self.notify("signed_out", occ, self.cred_mac[:12], None)
+        intent = self._intent("signed_out", occ)
+        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ, push=intent)
+        self._fire(intent)
         self.store.commit(lambda d: d.__setitem__("pending", None))
 
     async def _reconcile_pending(self, cred_rev):

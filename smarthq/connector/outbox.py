@@ -68,6 +68,13 @@ class Hub:
         return alerts.SILENT
 
 
+def take_push(data, occurrence_id):
+    """Clear the account's committed push intent once its outbox item is written (same commit)."""
+    acct = data.get("account") or {}
+    if (acct.get("push") or {}).get("occurrence_id") == occurrence_id:
+        acct["push"] = None
+
+
 class NotSent(Exception):
     """The announcement never reached the hub."""
 
@@ -162,15 +169,17 @@ class Outbox:
         return items
 
     def signin(self, reason, occurrence_id, cred_mac, retry_at=None):
-        """A sign-in problem entered without a tap: one push, if ticked. Never spoken or popped up."""
+        """A sign-in problem entered without a tap: one push, if ticked. Never spoken or popped up. The
+        account's push intent for it is taken in the same write as the item (review r6 item 2)."""
         if "signin" not in self.phones():
+            self.store.commit(lambda d: take_push(d, occurrence_id))
             log.info("signin stopped: %s", reason)
             return []
         now = self.wall()
         item = {"key": f"signin:{reason}:{cred_mac}:{occurrence_id}", "delivery": "phone", "type": "signin",
                 "reason": reason, "occurrence_id": occurrence_id, "retry_at": retry_at, "account": self.account(),
                 "created_at": now, "attempts": 0, "next_at": now, "state": "pending"}
-        self._commit([item], None)
+        self._commit([item], lambda d: take_push(d, occurrence_id))
         log.info("signin stopped: %s", reason)
         return [item]
 

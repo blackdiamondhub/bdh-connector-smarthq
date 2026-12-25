@@ -61,9 +61,25 @@ class Base(unittest.IsolatedAsyncioTestCase):
             self.tokens.append(tok)
 
         a = si.Account(self.store, self.vault, session_kw=self.srv.session_kw(), on_token=on_token,
-                       notify=lambda *args: self.pushes.append(args))
+                       notify=self.outbox_signin)
         self.accounts = getattr(self, "accounts", []) + [a]
         return a
+
+    def outbox_signin(self, reason, occ, cred_mac, retry_at):
+        """Stands in for Outbox.signin: one item per (reason, occurrence), written in the same commit that takes
+        the account's push intent. ``self.crash_before_outbox`` drops it, as a restart before the write would."""
+        if getattr(self, "crash_before_outbox", False):
+            return
+        from smarthq.connector.outbox import take_push
+
+        def mut(d):
+            take_push(d, occ)
+            key = f"signin:{reason}:{occ}"
+            if key not in d["sent"]:
+                d["sent"].append(key)
+                return True
+        if self.store.commit(mut):
+            self.pushes.append((reason, occ, cred_mac, retry_at))
 
     def capture_writes(self):
         """Every durable write from now on, as written (each is a point a restart can land on)."""
@@ -835,6 +851,29 @@ class FinishTests(Base):
             self.assertEqual(b.state(), "ok", "a restart at this write resumes ok")
             self.assertEqual(pushed, [], "and pushes nothing")
             await b.close()
+
+    async def test_a_give_up_with_a_restart_before_the_outbox_write_pushes_once(self):
+        # Review r6 item 2: the signed_out push intent is committed with the give-up; a restart before the
+        # outbox takes it replays it once, and a second restart sends nothing more.
+        a = await self.first_lost(give_up_s=0.2)
+        self.crash_before_outbox = True
+        for _ in range(100):
+            if not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"], "the process died before the outbox write")
+        self.assertEqual(self.store.data["account"]["push"]["reason"], "signed_out")
+        occ = a.acct.get("occurrence_id")
+        await a.close()
+        self.crash_before_outbox = False
+        for _ in range(2):
+            b = self.account()
+            await b.start()
+            self.assertEqual(b.state(), "needs_mfa")
+            await b.close()
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertEqual(self.pushes[-1][1], occ, "the give-up's own occurrence")
+        self.assertIsNone(self.store.data["account"].get("push"))
 
     async def test_a_restart_in_first_sign_in_save_lost_signs_out_once(self):
         a = await self.first_lost()

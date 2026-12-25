@@ -500,6 +500,50 @@ class GateTests(RefreshBase):
             self.assertEqual(pushed, [], "and pushes nothing")
             await b.close()
 
+    async def test_save_lost_entry_with_a_restart_before_the_outbox_write_pushes_once(self):
+        # Review r6: the save_lost entry push has its intent in the same write; a restart before the outbox
+        # took it replays it once (the vault read fails, so the restart stays save_lost).
+        self.crash_before_outbox = True
+        a = await self.signed_in()
+        c = await self.unsaved(a, retry_s=0.05)
+        c._token_expiration_time = datetime.datetime.now() - datetime.timedelta(seconds=1)
+        self.assertEqual(a.refresh_gate(c.access_valid()), "blocked")
+        for _ in range(50):
+            if a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(a.save_lost())
+        self.assertEqual(self.pushes, [])
+        self.assertEqual(self.store.data["account"]["push"]["reason"], "save_lost")
+        await a.close()
+        self.crash_before_outbox = False
+        for _ in range(2):
+            self.vault.fail_records = 1
+            b = self.account()
+            await b.start()
+            self.assertTrue(b.save_lost())
+            await b.close()
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
+        self.assertIsNone(self.store.data["account"].get("push"))
+
+    async def test_a_pushed_state_with_a_restart_before_the_outbox_write_pushes_once(self):
+        # The general rule, for _enter's pushes: GE rejecting the token signs out with its intent committed.
+        a = await self.signed_in()
+        n = len(self.pushes)
+        a._set_hold("too_many", 3600)                    # so the sign-out is _enter's, not a new sign-in
+        self.crash_before_outbox = True
+        await a.revoked()
+        self.assertEqual(a.state(), "needs_mfa")
+        self.assertEqual(self.store.data["account"]["push"]["reason"], "signed_out")
+        self.assertEqual(len(self.pushes), n)
+        await a.close()
+        self.crash_before_outbox = False
+        for _ in range(2):
+            b = self.account()
+            await b.start()
+            await b.close()
+        self.assertEqual([p[0] for p in self.pushes[n:]], ["signed_out"])
+
     async def test_a_restart_in_save_lost_with_a_failed_vault_read_stays_save_lost(self):
         a, _ = await self.lost()
         await a.close()

@@ -152,6 +152,28 @@ class PhoneTests(Base):
         self.assertEqual(self.hub.popups, [])
         self.assertEqual(self.hub.mine_calls, 0, "a sign-in push needs no fence on machines")
 
+    def test_signin_takes_the_account_push_intent_in_the_same_write(self):
+        # Review r6 item 2: the item and the cleared intent land together; a replay is a no-op.
+        intent = {"reason": "signed_out", "occurrence_id": "occ1", "cred_mac": "mac", "retry_at": None}
+        self.store.commit(lambda d: d["account"].__setitem__("push", dict(intent)))
+        writes = []
+        orig = self.store._write
+        self.store._write = lambda data: (writes.append(data), orig(data))
+        self.box.signin("signed_out", "occ1", "mac")
+        self.assertEqual(len(writes), 1)
+        self.assertIsNone(writes[0]["account"]["push"])
+        self.assertEqual([i["key"] for i in writes[0]["outbox"]], ["signin:signed_out:mac:occ1"])
+        self.box.signin("signed_out", "occ1", "mac")      # replayed after a restart
+        self.assertEqual(len(self.store.data["outbox"]), 1)
+        self.store._write = orig
+
+    def test_signin_unticked_still_takes_the_intent(self):
+        self.hub.settings["phone_alerts"] = ["done"]
+        self.store.commit(lambda d: d["account"].__setitem__("push", {"occurrence_id": "occ1"}))
+        self.box.signin("signed_out", "occ1", "mac")
+        self.assertIsNone(self.store.data["account"]["push"])
+        self.assertEqual(self.store.data["outbox"], [])
+
     def test_signin_superseded_is_dropped(self):
         self.box.signin("refused", "occ1", "mac", retry_at=self.clock.t + 900)
         self.current["signin"] = False
