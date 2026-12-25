@@ -174,6 +174,21 @@ class InventoryFenceTests(WorkerBase):
         w.io.shutdown(wait=False)
 
 
+class SigninCurrentTests(WorkerBase):
+    def test_save_lost_and_signed_out_pushes_are_told_apart(self):
+        # save_lost is needs_mfa + signed_out + save_failed on the wire: its push is current only while the
+        # account is still in it, and the ordinary signed_out push only once it has fallen to signed_out.
+        self.store.commit(lambda d: d["account"].update(state="needs_mfa", mfa_reason="signed_out",
+                                                        last_error="save_failed", occurrence_id="o1"))
+        self.assertTrue(self.w._signin_current("save_lost", "o1"))
+        self.assertFalse(self.w._signin_current("signed_out", "o1"))
+        self.store.commit(lambda d: d["account"].update(last_error="", occurrence_id="o2"))
+        self.assertFalse(self.w._signin_current("save_lost", "o1"))
+        self.assertTrue(self.w._signin_current("signed_out", "o2"))
+        self.store.commit(lambda d: d["account"].update(state="ok", occurrence_id="o3"))
+        self.assertFalse(self.w._signin_current("save_lost", "o3"), "recovered: nothing left to push")
+
+
 class RestartFenceTests(unittest.IsolatedAsyncioTestCase):
     """Review item 8: the alert fence is durable: a worker restart with the same credentials delivers what
     is pending; one with other credentials drops it; nothing is decided before the credentials are read."""

@@ -458,6 +458,14 @@ class TextTests(unittest.TestCase):
                          "GE refused the email or password. Check them in Settings → GE SmartHQ on the hub.")
         self.assertEqual(texts.FAULT_PHONE_TITLE, "Laundry stopped")
 
+    def test_save_lost_push_has_no_sign_in_instruction(self):
+        # Lead override of ux.md v5.12: one push on entering save_lost, its own title, nothing to do.
+        self.assertEqual(texts.signin_title("save_lost"), "Laundry alerts paused")
+        self.assertEqual(texts.signin_body("save_lost"), "The hub couldn't save its SmartHQ sign-in. It keeps "
+                                                         "trying and will resume laundry alerts by itself.")
+        self.assertNotIn(texts.HOME_NETWORK, texts.SIGNIN["save_lost"])
+        self.assertEqual(texts.signin_title("signed_out"), texts.SIGNIN_TITLE)
+
     def test_message_template(self):
         self.assertEqual(texts.message_text("", "X"), texts.DEFAULT_MESSAGE)
         self.assertEqual(texts.message_text("{machine} {other}", "X"), "X {other}")

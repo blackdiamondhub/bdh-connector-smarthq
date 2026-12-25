@@ -3,6 +3,7 @@ revocation; 429, 5xx, other 4xx and the network are transient and never lead to 
 rotated token may wait for its vault write at a time, across proactive refresh and reconnect."""
 import asyncio
 import datetime
+import time
 
 from smarthq.connector import client as cl
 from smarthq.connector import guard
@@ -262,11 +263,11 @@ class KeepAliveTests(RefreshBase):
 
 
 class GateTests(RefreshBase):
-    """Lead rulings b and 3, review r3 item 1: while a rotated token's vault write keeps failing, a reconnect
-    reuses the in-memory session (no grant) and only another rotation is blocked. The signed-in card shows
-    save_pending, then save_failed after 10 min, with no push. Once the access token has expired too the
-    account is signed out with one signed_out push, nothing is refreshed, and a write that lands later
-    resumes it. No password sign-in at any point."""
+    """Lead rulings b and 3, review r3 item 1, r4 item 2: while a rotated token's vault write keeps failing,
+    a reconnect reuses the in-memory session (no grant) and only another rotation is blocked. The signed-in
+    card shows save_pending, then save_failed after 10 min, with no push. Once the access token has expired
+    too the account is in save_lost (one "Laundry alerts paused" push, nothing to tap), nothing is refreshed,
+    and a write that lands later resumes it with no push. No password sign-in at any point."""
 
     async def signed_in(self):
         self.fake.mfa = False
@@ -331,8 +332,9 @@ class GateTests(RefreshBase):
         self.assertFalse(rec.done(), "the reconnect waits; nothing refreshed")
         self.assertEqual(len(self.grants()), 1)
         st = a.account_state("c1")
-        self.assertEqual((st.state, a.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
-        self.assertEqual([p[0] for p in self.pushes], ["signed_out"], "one push, however often it is checked")
+        self.assertEqual((st.state, st.mfa_reason, st.last_error), ("needs_mfa", "signed_out", "save_failed"))
+        self.assertEqual((st.challenge, st.mfa_stage), ("", ""), "save_lost: nothing to tap")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"], "one push, however often it is checked")
         self.assertEqual(stops, [1])
         self.assertEqual(sum("laundry alerts paused" in line for line in self.cap.lines), 1, "logged once")
         self.vault.fail_writes = 0                     # the hub can write again
@@ -348,6 +350,82 @@ class GateTests(RefreshBase):
         self.assertEqual(a.account_state("c1").last_error, "")
         self.assertEqual(len(self.pushes), 1, "no second push on recovery")
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw, "no password sign-in")
+
+    async def lost(self, give_up_s=3600):
+        """save_lost: the vault keeps failing and the in-memory access token has run out."""
+        old = si.SAVE_LOST_GIVE_UP_S
+        si.SAVE_LOST_GIVE_UP_S = give_up_s
+        self.addCleanup(setattr, si, "SAVE_LOST_GIVE_UP_S", old)
+        a = await self.signed_in()
+        c = await self.unsaved(a, retry_s=0.05)
+        c._token_expiration_time = datetime.datetime.now() - datetime.timedelta(seconds=1)
+        self.assertEqual(a.refresh_gate(c.access_valid()), "blocked")
+        for _ in range(50):
+            if a.save_lost() and self.pushes:
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(a.save_lost())
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
+        return a, c
+
+    async def test_a_send_during_save_lost_makes_no_ge_request(self):
+        # Review r4 item 2: while the writer owns recovery no challenge is issued, and a stale tap (a challenge
+        # from an older card, or a made-up one) is refused before any password or two-step request.
+        a, _ = await self.lost()
+        self.forget_passwords()
+        old = a._challenge("c1", "mfa", "send")          # a tab that still holds an earlier Send code card
+        self.assertEqual(a.account_state("c1").challenge, "")
+        n, pw = self.ge_requests(), self.fake.count("/oauth2/g_authenticate")
+        for ch in (old, "f" * 32):
+            for action in ("mfa_send", "mfa_verify", "accept"):
+                res = await a.accept(ch, "c1", time.monotonic() + 20, action, code=fg.GOOD)
+                self.assertEqual(res.outcome, "stale", action)
+        self.assertEqual((await a._send(time.monotonic() + 20)).outcome, "stale")
+        await a._auto_signin(reason="signed_out")
+        await a.poll()
+        self.assertEqual(self.ge_requests(), n, "no GE request of any kind")
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw)
+        self.assertEqual(self.account_paths(), [])
+        self.assertTrue(a.save_lost())
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
+
+    async def test_save_lost_then_the_writer_gives_up_is_signed_out_with_one_more_push(self):
+        a, _ = await self.lost(give_up_s=0.2)
+        for _ in range(100):
+            if not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.mfa_reason, st.last_error), ("needs_mfa", "signed_out", ""))
+        self.assertTrue(st.challenge, "the ordinary signed-out card can Send")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertIsNone(a.unsaved)
+        self.assertIsNone(a.retry_task)
+        self.forget_passwords()
+        pw = self.fake.count("/oauth2/g_authenticate")
+        await self.tap(a, "mfa_send")
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw + 1, "Send signs in again")
+        self.assertEqual(len(self.pushes), 2)
+
+    async def test_save_lost_then_ge_rejects_the_held_token_is_signed_out(self):
+        a, _ = await self.lost()
+        await a.revoked()
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.mfa_reason, st.last_error), ("needs_mfa", "signed_out", ""))
+        self.assertTrue(st.challenge)
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw, "no automatic password sign-in")
+
+    async def test_save_lost_across_a_restart_is_signed_out_with_one_more_push(self):
+        a, _ = await self.lost()
+        await a.close()
+        b = self.account()
+        await b.start()
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.mfa_reason, st.last_error), ("needs_mfa", "signed_out", ""))
+        self.assertTrue(st.challenge)
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
 
     async def test_sign_out_opens_the_gate(self):
         a = await self.signed_in()

@@ -20,7 +20,7 @@ from . import guard, texts
 from .client import WS_AUTHORITY, ReadOnlyClient, Revoked
 from .engine import Engine
 from .outbox import Outbox
-from .signin import Account
+from .signin import SAVE_LOST_ERROR, Account
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -421,7 +421,10 @@ class Worker:
     def _signin_current(self, reason, occurrence_id):
         acct = self.store.data["account"]
         state = acct.get("state")
-        cur = "signed_out" if state == "needs_mfa" else state
+        cur = state
+        if state == "needs_mfa":
+            # save_lost is needs_mfa + signed_out + save_failed on the wire (SDK 0.68.0 has no save_lost code).
+            cur = "save_lost" if acct.get("last_error") == SAVE_LOST_ERROR else "signed_out"
         return cur == reason and acct.get("occurrence_id") == occurrence_id
 
     def _fault_current(self, serial, fault_id):

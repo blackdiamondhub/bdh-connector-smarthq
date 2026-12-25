@@ -61,6 +61,10 @@ UNSAVED_ERROR_S = 600      # after 10 min of failed writes the account card show
 SAVE_S = 600               # save_until: 10 min after the code was taken
 FINISH_POLL_S = 30         # the token exchange retries once within 30 s of the callback
 EXCHANGE_TIMEOUT_S = 10
+SAVE_LOST_GIVE_UP_S = 3600  # save_lost: how long the background writer keeps trying before plain signed_out
+# save_lost on the wire (ux.md v5.12, review r4 item 2): SDK 0.68.0 has no save_lost code, so it is needs_mfa +
+# mfa_reason signed_out + this last_error, with no challenge. Ordinary signed_out has an empty last_error.
+SAVE_LOST_ERROR = "save_failed"
 
 PUSHED = {"bad_credentials", "needs_terms", "needs_consent", "mfa_unsupported", "refused"}
 NO_AUTO = {"needs_mfa", "mfa_locked", "bad_credentials", "mfa_unsupported"}
@@ -204,7 +208,8 @@ class Account:
         self.session_access = None          # (refresh, access, expiry) from GE's last grant: memory only
         self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
         self.unsaved_since = None           # monotonic: when that write first failed
-        self.expired_out = False            # that put the account in the signed-out state (ruling 3)
+        self.expired_out = False            # save_lost: the background writer owns recovery (review r4 item 2)
+        self.expired_since = None           # monotonic: when save_lost began
         self.unsaved_expired = False        # the in-memory access token ran out while it was unsaved
         self.saved = asyncio.Event()        # set when nothing is unsaved
         self.saved.set()
@@ -454,6 +459,10 @@ class Account:
 
     async def _resume_or_gate(self, reason):
         """Use the stored token for these credentials if there is one; else the gate (automatic)."""
+        if not self.expired_out and self.state() == "needs_mfa" and self.acct.get("last_error") == SAVE_LOST_ERROR:
+            # save_lost from before a restart: the session it was holding is gone, so nothing will resume it.
+            self._lost_gives_up()
+            return
         if self.state() in NO_AUTO:
             return
         try:
@@ -495,12 +504,17 @@ class Account:
     async def revoked(self):
         """GE refused the refresh token (§1.8.3): one gated password sign-in, never a code."""
         async with self.lock:
+            lost = self.save_lost()
             self.token = None
             self.session_access = None
             self._clear_unsaved()
             self._set(dead_rev=self.acct.get("rev") or 0)
             if self.on_signed_out is not None:
                 await self.on_signed_out()
+            if lost:
+                # GE refused the token save_lost was holding: ordinary signed_out, which can Send.
+                self._lost_gives_up()
+                return
             if self.state() in NO_AUTO:
                 return
             if self._hold("locked") or self._hold("too_many"):
@@ -525,26 +539,45 @@ class Account:
         return "blocked"
 
     async def _expired_out(self):
-        """The in-memory session ran out while its token still isn't saved (lead ruling 3, review r3 item 1):
-        the signed-out error state with the existing signed_out push, once. Nothing is refreshed and no
-        password sign-in starts; the background writer keeps trying, and if it lands the session resumes."""
+        """The in-memory session ran out while its token still isn't saved (review r4 item 2, ux.md v5.12):
+        save_lost. Alerts stop, one "Laundry alerts paused" push, and the card offers nothing to tap; nothing
+        is refreshed and no password sign-in starts while the background writer owns recovery. If the write
+        lands the session resumes (no push); if the writer gives up, plain signed_out (:meth:`_lost_gives_up`)."""
         async with self.lock:
             if self.unsaved is None or not self.unsaved_expired or self.state() != "ok":
                 return
             self.expired_out = True
+            self.expired_since = self.mono()
+            self._drop_challenges()
             occ = _rand.token_hex(8)
             if self.on_signed_out is not None:
                 await self.on_signed_out()
-            self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ)
+            self._set(state="needs_mfa", mfa_reason="signed_out", last_error=SAVE_LOST_ERROR, occurrence_id=occ)
             if self.notify is not None:
-                self.notify("signed_out", occ, self.cred_mac[:12], None)
+                self.notify("save_lost", occ, self.cred_mac[:12], None)
+
+    def save_lost(self):
+        """In save_lost: non-actionable (no challenge, every tap stale)."""
+        return self.expired_out or (self.state() == "needs_mfa" and self.acct.get("last_error") == SAVE_LOST_ERROR)
+
+    def _lost_gives_up(self):
+        """save_lost ends without the write (the writer gave up, or a restart lost the session): the ordinary
+        signed-out card, which can Send, and the existing signed_out push (one more)."""
+        self.expired_out, self.expired_since = False, None
+        self.token = None
+        self.session_access = None
+        self._drop_challenges()
+        occ = _rand.token_hex(8)
+        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ)
+        if self.notify is not None:
+            self.notify("signed_out", occ, self.cred_mac[:12], None)
 
     async def _resume_saved(self):
-        """The token that was stuck is saved after all: back to ok on it (no grant, no password)."""
+        """The token that was stuck is saved after all: back to ok on it (no grant, no password, no push)."""
         async with self.lock:
             if not self.expired_out or self.token is None or self.unsaved is not None:
                 return
-            self.expired_out = False
+            self.expired_out, self.expired_since = False, None
             if self.state() == "needs_mfa" and self.acct.get("mfa_reason") == "signed_out":
                 self._enter("ok")
                 if self.on_token is not None:
@@ -564,6 +597,7 @@ class Account:
         self.unsaved = None
         self.unsaved_since = None
         self.unsaved_expired = False
+        self.expired_out, self.expired_since = False, None
         self.saved.set()
         t, self.retry_task = self.retry_task, None
         if t is not None and not t.done() and t is not asyncio.current_task():
@@ -600,6 +634,12 @@ class Account:
                 async with self.lock:
                     tok = self.unsaved
                     if tok is None or self.token != tok:
+                        return
+                    if self.expired_out and self.mono() - (self.expired_since or 0) >= SAVE_LOST_GIVE_UP_S:
+                        # save_lost for too long: the writer gives up and the admin can sign in again.
+                        log.warning("token still not saved; giving up: signed out")
+                        res = "gave_up"
+                        self._lost_gives_up()
                         return
                     res = await self._write_token(tok, self.acct.get("cred_rev") or "")
                     if res == "ok" and self.store.data.get("pending"):
@@ -666,6 +706,8 @@ class Account:
         self.store.commit(mut)
 
     async def _auto_signin(self, reason, allow_from=None):
+        if self.save_lost():
+            return
         state = self.state()
         if state in NO_AUTO and (allow_from is None or state not in allow_from):
             return
@@ -851,6 +893,9 @@ class Account:
         state = self.state()
         last_error = acct.get("last_error") or ""
         kw = {"email": email, "last_error": last_error}
+        if self.save_lost():
+            # Review r4 item 2: the background writer owns recovery; nothing to tap, so no challenge.
+            return ap.AccountState("needs_mfa", email=email, mfa_reason="signed_out", last_error=SAVE_LOST_ERROR)
         if acct.get("retry_at"):
             kw["retry_at"] = acct["retry_at"]
         if state == "ok":
@@ -914,6 +959,9 @@ class Account:
         async with self.lock:
             # Checked again after the lock: a wait here must not outlive the hub's deadline.
             if self.mono() >= mono_deadline - 1:
+                return ap.AccountResult("stale")
+            if self.save_lost():
+                # Review r4 item 2: no tap acts while the writer owns recovery, whatever challenge it carries.
                 return ap.AccountResult("stale")
             c = self.challenges.get(challenge)
             want = {"accept": ("terms", "consent"), "mfa_send": ("mfa",), "mfa_verify": ("mfa",)}[action]
@@ -999,6 +1047,8 @@ class Account:
 
     # Send code (§1.8.1 steps 1–8).
     async def _send(self, mono_deadline):
+        if self.save_lost():
+            return ap.AccountResult("stale")   # never a password or two-step request during save_lost
         now = self.wall()
         att = self._live_attempt()
         if att is not None and att.stage != "code":
@@ -1450,7 +1500,7 @@ class Account:
         occ = (self.store.data.get("pending") or {}).get("occurrence_id") or occ
         if self.on_signed_out is not None:
             await self.on_signed_out()
-        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="save_failed", occurrence_id=occ)
+        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ)
         if self.notify is not None:
             self.notify("signed_out", occ, self.cred_mac[:12], None)
         self.store.commit(lambda d: d.__setitem__("pending", None))

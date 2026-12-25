@@ -20,6 +20,10 @@ DONE_TITLE = "Laundry done"
 FAULT_PHONE_TITLE = "Laundry stopped"
 FAULT_POPUP_TITLE = "Laundry stopped"
 SIGNIN_TITLE = "Can't sign in to SmartHQ"
+# The one push on entering save_lost (lead override of ux.md v5.12): no sign-in instruction, since the hub
+# recovers by itself; if it can't, the ordinary signed_out push follows.
+SAVE_LOST_TITLE = "Laundry alerts paused"
+SIGNIN_TITLES = {"save_lost": SAVE_LOST_TITLE}
 # The name a machine gets when GE has no unique nickname for it (ux.md v5.8 b): never "washer"/"dryer".
 MACHINE_FALLBACK = "Laundry machine {serial}"
 HOME_NETWORK = "open Settings → GE SmartHQ on the hub from a phone or computer on the home network (Wi-Fi or VPN)"
@@ -53,6 +57,8 @@ SIGNIN = {
     "mfa_unsupported": "SmartHQ asked for a sign-in step the hub can't do, so laundry alerts are paused. To see "
                        f"what to do, {HOME_NETWORK}.",
     "refused": "SmartHQ is refusing sign-ins from the hub for now. The hub tries again by itself at {when}.",
+    "save_lost": "The hub couldn't save its SmartHQ sign-in. It keeps trying and will resume laundry alerts by "
+                 "itself.",
 }
 
 # Cycle labels (ux.md §1.1): deferred past b1, so every cycle uses the "no cycle name" form.
@@ -186,6 +192,10 @@ def fault_body(name, code):
     return FAULT_PHONE[code].replace("{name}", name)
 
 
+def signin_title(reason):
+    return SIGNIN_TITLES.get(reason, SIGNIN_TITLE)
+
+
 def signin_body(reason, retry_at=None, now=None):
     body = SIGNIN[reason]
     if "{when}" in body:
@@ -203,7 +213,8 @@ BANNED = ("owner", "dashboard", "bound", "binding", "supervisor", "container", "
 
 def all_strings():
     """Every fixed user-facing string, for the word-ban test."""
-    out = [DEFAULT_MESSAGE, DONE_TITLE, FAULT_PHONE_TITLE, FAULT_POPUP_TITLE, SIGNIN_TITLE, SIGNAL_GUEST]
+    out = [DEFAULT_MESSAGE, DONE_TITLE, FAULT_PHONE_TITLE, FAULT_POPUP_TITLE, SIGNIN_TITLE, SAVE_LOST_TITLE,
+           SIGNAL_GUEST]
     out += list(FAULT_PHONE.values()) + list(FAULT_SPOKEN.values()) + list(SIGNAL_TEXT.values())
     out += list(SIGNIN.values()) + [machine_name("SA000001N")]
     return out

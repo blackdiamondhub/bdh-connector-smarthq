@@ -355,7 +355,7 @@ class Outbox:
                                                       item["finished_at"])
         if item["type"] == "fault":
             return texts.FAULT_PHONE_TITLE, texts.fault_body(name, item["code"])
-        return texts.SIGNIN_TITLE, texts.signin_body(item["reason"], item.get("retry_at"), self.wall())
+        return texts.signin_title(item["reason"]), texts.signin_body(item["reason"], item.get("retry_at"), self.wall())
 
     def _spoken(self, due, refs, now):
         pending = [i for i in self.store.data["outbox"] if i["state"] == "pending" and i["delivery"] == "spoken"]
