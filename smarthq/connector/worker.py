@@ -8,6 +8,7 @@ single-thread executor, so the loop never waits on the hub and the hub calls nev
 import asyncio
 import collections
 import concurrent.futures
+import functools
 import logging
 import os
 import threading
@@ -415,8 +416,9 @@ class Worker:
         return sorted(m.serial for m in self.engine.machines.values()
                       if m.serial and m.kind and m.serial not in self.engine.removed)
 
-    def _notify_signin(self, reason, occurrence_id, cred_mac, retry_at):
-        self.loop.run_in_executor(self.io, self.outbox.signin, reason, occurrence_id, cred_mac, retry_at)
+    def _notify_signin(self, reason, occurrence_id, cred_mac, retry_at, at=None):
+        self.loop.run_in_executor(self.io, functools.partial(self.outbox.signin, reason, occurrence_id, cred_mac,
+                                                             retry_at, at=at))
 
     def _signin_current(self, reason, occurrence_id):
         acct = self.store.data["account"]

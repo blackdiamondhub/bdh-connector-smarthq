@@ -65,7 +65,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.accounts = getattr(self, "accounts", []) + [a]
         return a
 
-    def outbox_signin(self, reason, occ, cred_mac, retry_at):
+    def outbox_signin(self, reason, occ, cred_mac, retry_at, at=None):
         """Stands in for Outbox.signin: one item per (reason, occurrence), written in the same commit that takes
         the account's push intent. ``self.crash_before_outbox`` drops it, as a restart before the write would."""
         if getattr(self, "crash_before_outbox", False):

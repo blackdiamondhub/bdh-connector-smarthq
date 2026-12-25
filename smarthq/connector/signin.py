@@ -265,11 +265,14 @@ class Account:
     # so a restart anywhere in between sends exactly one push: the outbox's key (reason + occurrence) makes
     # a replay of an already-queued or sent intent a no-op.
     def _intent(self, reason, occ, retry_at=None):
-        return {"reason": reason, "occurrence_id": occ, "cred_mac": self.cred_mac[:12], "retry_at": retry_at}
+        # ``at``: the event's own time, so a replay keeps the 30-minute expiry of the event (review r7).
+        return {"reason": reason, "occurrence_id": occ, "cred_mac": self.cred_mac[:12], "retry_at": retry_at,
+                "at": self.wall()}
 
     def _fire(self, intent):
         if intent and self.notify is not None:
-            self.notify(intent["reason"], intent["occurrence_id"], intent["cred_mac"], intent.get("retry_at"))
+            self.notify(intent["reason"], intent["occurrence_id"], intent["cred_mac"], intent.get("retry_at"),
+                        at=intent.get("at"))
 
     def replay_push(self):
         """A push intent committed with its state but not yet taken by the outbox (a restart in between).

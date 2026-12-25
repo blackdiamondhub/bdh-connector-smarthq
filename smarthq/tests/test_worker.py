@@ -4,12 +4,14 @@ import asyncio
 import os
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 
 from bdh_sdk import appliances as real_ap
 from smarthq.connector import client as cl
 from smarthq.connector import signin as si
+from smarthq.connector import texts
 from smarthq.connector.store import Store
 from smarthq.connector.worker import Worker
 from smarthq.tests import fakege as fg
@@ -189,9 +191,8 @@ class SigninCurrentTests(WorkerBase):
         self.assertFalse(self.w._signin_current("save_lost", "o3"), "recovered: nothing left to push")
 
 
-class RestartFenceTests(unittest.IsolatedAsyncioTestCase):
-    """Review item 8: the alert fence is durable: a worker restart with the same credentials delivers what
-    is pending; one with other credentials drops it; nothing is decided before the credentials are read."""
+class RestartBase(unittest.IsolatedAsyncioTestCase):
+    """Workers restarted on one store file, with the real outbox and a fake hub."""
 
     async def asyncSetUp(self):
         from smarthq.tests.test_outbox import FakeHub
@@ -206,11 +207,11 @@ class RestartFenceTests(unittest.IsolatedAsyncioTestCase):
             await w.account.close()
             w.io.shutdown(wait=False)
 
-    async def worker(self, vault, start=True):
+    async def worker(self, vault, start=True, wall=time.time):
         store = Store(self.path)
         # No GE request from these tests: the automatic sign-in is held off.
         store.commit(lambda d: d["holds"].__setitem__("backoff", 4_000_000_000))
-        w = Worker(store=store, vault=vault, appliances=FakeAp(), hub=self.hub)
+        w = Worker(store=store, vault=vault, appliances=FakeAp(), hub=self.hub, wall=wall)
         w.loop, w.queue = asyncio.get_running_loop(), asyncio.Queue()
         self.workers.append(w)
         if start:
@@ -227,6 +228,12 @@ class RestartFenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(w.store.data["outbox"]), 1)
         # the retry is due by the time the worker comes back
         w.store.commit(lambda d: [i.__setitem__("next_at", 0) for i in d["outbox"]])
+
+
+
+class RestartFenceTests(RestartBase):
+    """Review item 8: the alert fence is durable: a worker restart with the same credentials delivers what
+    is pending; one with other credentials drops it; nothing is decided before the credentials are read."""
 
     async def test_same_credentials_deliver_after_a_restart(self):
         w1 = await self.worker(fg.FakeVault())
@@ -261,7 +268,7 @@ class RestartFenceTests(unittest.IsolatedAsyncioTestCase):
         w3 = await self.worker(fg.FakeVault())
         self.assertNotIn(w3.account.fence(), (epoch, w2.account.fence()), "an old generation never matches again")
 
-class PushIntentRestartTests(RestartFenceTests):
+class PushIntentRestartTests(RestartBase):
     """Review r6 item 2 through the real worker and outbox: a push-implying state committed with its intent,
     then a restart before the outbox write: the next worker queues exactly one item and clears the intent."""
 
@@ -271,7 +278,7 @@ class PushIntentRestartTests(RestartFenceTests):
         mac = w1.account.cred_mac[:12]
         await asyncio.get_running_loop().run_in_executor(w1.io, lambda: None)
         w1.store.commit(lambda d: (d["outbox"].clear(), d["sent"].clear()))   # whatever its start queued
-        w1.account.notify = lambda *args: None           # the process dies before the outbox write
+        w1.account.notify = lambda *args, **kw: None     # the process dies before the outbox write
         w1.account._enter("needs_mfa", reason="signed_out")
         occ = w1.store.data["account"]["occurrence_id"]
         self.assertEqual(w1.store.data["account"]["push"]["occurrence_id"], occ)
@@ -283,6 +290,48 @@ class PushIntentRestartTests(RestartFenceTests):
         items = Store(self.path).data["outbox"]
         self.assertEqual([i["key"] for i in items], [f"signin:signed_out:{mac}:{occ}"])
         self.assertEqual(items[0]["account"], w.account.fence())
+
+
+class PushIntentExpiryTests(RestartBase):
+    """Review r7: a replayed intent keeps its event's time, so the 30-minute phone expiry counts from the
+    event, not from the restart."""
+
+    async def crashed(self, clock):
+        self.hub.settings["phone_alerts"] = ["signin"]
+        w1 = await self.worker(fg.FakeVault(), wall=lambda: clock[0])
+        await asyncio.get_running_loop().run_in_executor(w1.io, lambda: None)
+        w1.store.commit(lambda d: (d["outbox"].clear(), d["sent"].clear()))
+        w1.account.notify = lambda *args, **kw: None     # the process dies before the outbox write
+        w1.account._enter("needs_mfa", reason="signed_out")
+        self.assertEqual(w1.store.data["account"]["push"]["at"], clock[0])
+        return w1.store.data["account"]["occurrence_id"]
+
+    async def restart(self, clock):
+        w = await self.worker(fg.FakeVault(), wall=lambda: clock[0])
+        await asyncio.get_running_loop().run_in_executor(w.io, lambda: None)
+        self.assertIsNone(w.store.data["account"].get("push"), "the intent is taken either way")
+        return w
+
+    async def test_a_restart_inside_the_window_queues_once_with_the_event_time(self):
+        clock = [1_000_000.0]
+        await self.crashed(clock)
+        clock[0] += 20 * 60                              # back after 20 min
+        w = await self.restart(clock)
+        await self.restart(clock)
+        items = Store(self.path).data["outbox"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["created_at"], 1_000_000.0, "the event's time, not the restart's")
+        w.outbox.tick()
+        self.assertEqual([p[0] for p in self.hub.phones], [texts.SIGNIN_TITLE], "sent once, inside the window")
+
+    async def test_a_restart_after_expiry_clears_the_intent_without_sending(self):
+        clock = [1_000_000.0]
+        await self.crashed(clock)
+        clock[0] += 2 * 3600                             # back after 2 h
+        w = await self.restart(clock)
+        self.assertEqual(w.store.data["outbox"], [])
+        w.outbox.tick()
+        self.assertEqual(self.hub.phones, [])
 
 
 class ParkedClient(cl.ReadOnlyClient):
@@ -309,7 +358,7 @@ class FirstSignInWorkerTests(SigninBase):
         self.w = Worker(store=self.store, vault=self.vault, appliances=FakeAp(),
                         session_kw=self.srv.session_kw(), client_cls=ParkedClient)
         self.w.loop, self.w.queue = asyncio.get_running_loop(), asyncio.Queue()
-        self.w.account.notify = lambda *args: self.pushes.append(args)
+        self.w.account.notify = lambda *args, **kw: self.pushes.append(args)
 
     async def asyncTearDown(self):
         await self.w.stop()
