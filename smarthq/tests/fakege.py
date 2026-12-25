@@ -46,6 +46,14 @@ INTERSTITIAL = """<html><body><form id="sendForm" method="post"
  action="/account/active/security/verify/sendtotp/process?emailType=MFA_VERIFICATION">
 <input type="hidden" name="mfaType" value="MFATYPE"><input type="hidden" name="_csrf" value="CSRF2">
 </form></body></html>"""
+# Terms and consent pages (§1.7.2), shaped by the fields gehomesdk's handlers post (pages.py TERMS_*/CONSENT_*).
+TERMS_PAGE = """<html><body><form method="post" action="/oauth2/terms/accept">
+<input type="hidden" name="_csrf" value="CSRF3"><input type="hidden" name="signature" value="s">
+<input type="checkbox" name="developerTerms"><input type="checkbox" name="connected_terms">
+</form><a href="https://www.geappliances.com/connected-home-smart-appliances/terms">Terms</a></body></html>"""
+CONSENT_PAGE = """<html><body><form id="frmsignin" method="post" action="/oauth2/code">
+<input type="hidden" name="_csrf" value="CSRF4"><input type="hidden" name="signature" value="s">
+<input type="hidden" name="authorized" value=""></form></body></html>"""
 CODE_PAGE = """<html><body><form id="codeForm" method="post" action="/account/active/security/verify/totpcode/process">
 <input type="hidden" name="mfaType" value="{mfa}"><input name="totpCode" value="{echo}">
 <input type="hidden" name="_csrf" value="{csrf}"></form><p>{msg}</p></body></html>"""
@@ -101,7 +109,8 @@ class FakeGE:
         self.a = "ok"          # ok | 500 | slow
         self.b = "ok"          # ok | slow | no_form | 429
         self.c = "ok"          # ok | locked | slow
-        self.terms = False
+        self.terms = False     # the no-MFA sign-in lands on GE's terms page instead of the callback
+        self.after_terms = "callback"   # callback | consent | foreign: where /oauth2/auth?after=terms goes
         self.callback = "ok"   # ok | foreign | no_state | wrong_state | error (the OAuth callback GE sends)
         self.state = None      # the state from the last /oauth2/auth
         self.refresh = []      # queued replies to refresh-token grants: 200 | 429 | 500 | 503 | 400 | "400other" | 401 | "slow" | "no_token"
@@ -137,7 +146,11 @@ class FakeGE:
         p = request.path
         jar_ok = request.cookies.get("JSESSIONID") == "JSESS-1"
         if p == "/oauth2/auth":
-            if self.terms and jar_ok and request.query.get("after") == "terms":
+            if jar_ok and request.query.get("after") == "terms":
+                if self.after_terms == "consent":
+                    return web.Response(text=CONSENT_PAGE, content_type="text/html")
+                if self.after_terms == "foreign":
+                    raise web.HTTPFound("https://evil.example/cb?code=AUTHCODE77&state=" + (self.state or ""))
                 raise web.HTTPFound(self.redirect())
             if "state" in request.query:
                 self.state = request.query["state"]
@@ -151,7 +164,13 @@ class FakeGE:
                 return web.Response(text='<form id="frmsignin" action="/oauth2/g_authenticate">'
                                          '<input name="_csrf" value="x"><div class="error">bad</div></form>',
                                     content_type="text/html")
+            if self.terms and not self.mfa:
+                return web.Response(text=TERMS_PAGE, content_type="text/html")
             raise web.HTTPFound(guard.CHOOSER_PATH if self.mfa else self.redirect())
+        if p == "/oauth2/terms/accept" and request.method == "POST" and jar_ok:
+            raise web.HTTPFound("/oauth2/auth?after=terms")      # a hop back through the authorize step
+        if p == "/oauth2/code" and request.method == "POST" and jar_ok:
+            raise web.HTTPFound(self.redirect())
         if p == "/oauth2/token" and body.get("grant_type") == "refresh_token":
             r = self.refresh.pop(0) if self.refresh else 200
             if r == "slow":

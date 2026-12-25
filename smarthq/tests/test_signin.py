@@ -518,6 +518,60 @@ class SeamTests(Base):
         self.assertEqual(len(self.fake.posts(guard.VERIFY_PATH)), 1, "nothing retried")
 
 
+class AcceptHopTests(Base):
+    """Review round 2, item 4: a consent/terms POST that redirects to /oauth2/auth is pending until its walk
+    ends on our callback (accepted) or on a form that gets its own tap."""
+
+    def token_posts(self):
+        return len(self.fake.posts("/oauth2/token"))
+
+    async def at_terms(self):
+        self.fake.mfa, self.fake.terms = False, True
+        a = self.account()
+        await a.start()
+        self.assertEqual(a.state(), "needs_terms")
+        self.assertEqual(self.token_posts(), 0)
+        st = a.account_state("c1")
+        self.assertEqual(st.purpose, "terms")
+        return a, st.challenge
+
+    async def test_a_hop_that_ends_on_our_callback_is_finishing_then_signed_in(self):
+        a, ch = await self.at_terms()
+        res = await self.tap(a, "accept", challenge=ch)
+        self.assertEqual(res.outcome, "finishing", "not accepted before the walk validated anything")
+        await self.finished(a)
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(self.token_posts(), 1)
+
+    async def test_a_hop_that_fails_validation_never_exchanges(self):
+        a, ch = await self.at_terms()
+        self.fake.after_terms = "foreign"
+        res = await self.tap(a, "accept", challenge=ch)
+        self.assertEqual(res.outcome, "finishing")
+        await self.finished(a)
+        self.assertEqual(self.token_posts(), 0)
+        self.assertNotEqual(a.state(), "ok")
+        self.assertNotEqual(a.state(), "finishing")
+        self.assertEqual(self.tokens, [])
+
+    async def test_a_hop_to_a_consent_form_waits_for_its_own_tap(self):
+        a, ch = await self.at_terms()
+        self.fake.after_terms = "consent"
+        res = await self.tap(a, "accept", challenge=ch)
+        self.assertEqual(res.outcome, "finishing")
+        await self.finished(a)
+        self.assertEqual(a.state(), "needs_consent")
+        self.assertEqual(self.fake.posts("/oauth2/code"), [], "the consent form isn't submitted by itself")
+        self.assertEqual(self.token_posts(), 0)
+        st = a.account_state("c1")
+        self.assertEqual(st.purpose, "consent")
+        res = await self.tap(a, "accept", challenge=st.challenge)
+        self.assertEqual(res.outcome, "accepted")
+        await self.finished(a)
+        self.assertEqual(len(self.fake.posts("/oauth2/code")), 1)
+        self.assertEqual(a.state(), "ok")
+
+
 class CallbackTests(Base):
     """Item 1: the OAuth callback must be our own redirect URI with the state we sent (§1.7.2)."""
 

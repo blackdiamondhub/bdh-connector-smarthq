@@ -1113,7 +1113,7 @@ class Account:
             return ap.AccountResult("locked")
         if location is not None:
             if self._finish_from(location, att, oauth_paths=None):
-                return ap.AccountResult("finishing")
+                return ap.AccountResult("finishing")   # a callback or a hop: the exchange runs after the hook
             await self._drop_attempt()
             self._set(last_error="")
             return ap.AccountResult("rejected")
@@ -1158,19 +1158,25 @@ class Account:
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return ap.AccountResult("no_answer")
         if status in (301, 302, 303, 307, 308) and location:
-            # The consent/terms step hands back to /oauth2/auth (a separate transition), or to our callback.
-            if self._finish_from(location, att, oauth_paths=("/oauth2/auth",)):
+            # The consent/terms step hands back to our callback (validated: accepted), or to /oauth2/auth on
+            # GE's accounts host, a hop whose walk hasn't validated a callback or a form yet (review round 2,
+            # item 4): pending ("finishing") until the walk ends on our callback or on a form tapped separately.
+            how = self._finish_from(location, att, oauth_paths=("/oauth2/auth",))
+            if how == "callback":
                 return ap.AccountResult("accepted")
+            if how == "hop":
+                return ap.AccountResult("finishing")
         await self._drop_attempt()
         return ap.AccountResult("rejected")
 
     def _finish_from(self, location, att, oauth_paths):
         """C's or the accept POST's redirect: our callback with our state → exchange its code; a hop on GE's
-        accounts host → walk it later; anything else → False (the caller rejects)."""
+        accounts host → walk it later; anything else → False (the caller rejects). ``"callback"`` or ``"hop"``
+        when a finish was started."""
         verdict, auth_code = guard.callback(location, att.permits.oauth_state)
         if verdict == "ok":
             self._finish_later(auth_code=auth_code, session_att=att)
-            return True
+            return "callback"
         if verdict != "none":
             return False
         target = URL(ACC + "/").join(URL(location))
@@ -1181,7 +1187,7 @@ class Account:
         if oauth_paths is not None and target.path not in oauth_paths:
             return False
         self._finish_later(location=str(target), session_att=att)
-        return True
+        return "hop"
 
     # -- finishing after the hook returned (R9-2) ---------------------------------------------------------
     def _finish_later(self, *, token=None, auth_code=None, location=None, session_att=None):
