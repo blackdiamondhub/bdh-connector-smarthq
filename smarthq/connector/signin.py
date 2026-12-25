@@ -582,6 +582,10 @@ class Account:
                     if tok is None or self.token != tok:
                         return
                     res = await self._write_token(tok, self.acct.get("cred_rev") or "")
+                    if res == "ok" and self.store.data.get("pending"):
+                        # A tapped sign-in's token that missed its save deadline: now saved, so a restart
+                        # has nothing to reconcile.
+                        self.store.commit(lambda d: d.__setitem__("pending", None))
                     if res != "failed":
                         return
                 delay = min(delay * 2, 300)
@@ -1353,6 +1357,7 @@ class Account:
             "occurrence_id": None, "save_until": until}))
         self.token = token
         delay = 2
+        first_fail = None
         while True:
             if fid is not None and not self._finish_current(cred_rev, cred_gen, fid):
                 self.store.commit(lambda d: d.__setitem__("pending", None))
@@ -1377,9 +1382,24 @@ class Account:
                 self.store.commit(lambda d: d.__setitem__("pending", None))
                 self._spawn(self.poll())
                 return
+            if first_fail is None:
+                first_fail = self.mono()
             if self.wall() >= until:
-                self.token = None
-                await self._save_failed()
+                # GE gave a working session that the hub can't save yet (review r3 item 2): signed in on it,
+                # no push; the background writer keeps the pending marker's rev, and only the session
+                # running out (or a restart losing it) signs out.
+                def done(d):
+                    d["backoff_step"] = 0
+                    d["holds"].pop("backoff", None)
+                    self._new_episode(d)
+                self.store.commit(done)
+                self.unsaved, self.unsaved_since, self.unsaved_expired = token, first_fail, False
+                self.saved.clear()
+                self._enter("ok", by_tap=True)
+                if self.on_token is not None:
+                    await self.on_token(token)
+                if self.retry_task is None or self.retry_task.done():
+                    self.retry_task = self._spawn(self._retry_rotation())
                 return
             self._set(state="finishing", last_error="save_pending")
             self.lock.release()

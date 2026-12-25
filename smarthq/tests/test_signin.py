@@ -686,6 +686,37 @@ class FinishTests(Base):
         self.assertEqual(len([p for p in self.pushes if p[0] == "signed_out"]), 1)
         self.assertEqual(self.ge_requests(), n)
 
+    async def test_a_save_that_misses_its_deadline_stays_signed_in_with_no_push(self):
+        # Review r3 item 2: GE's session works, only the save fails: signed in on it (save_pending, then
+        # save_failed after 10 min), no signed_out push; the write landing later clears the marker.
+        old, old_r = si.SAVE_S, si.ROTATE_RETRY_S
+        si.SAVE_S, si.ROTATE_RETRY_S = 0.3, 0.05
+        self.addCleanup(setattr, si, "SAVE_S", old)
+        self.addCleanup(setattr, si, "ROTATE_RETRY_S", old_r)
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 10 ** 6
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        for _ in range(100):
+            if a.state() == "ok":
+                break
+            await asyncio.sleep(0.05)
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", "save_pending"))
+        self.assertEqual(self.tokens, ["RT-SECRET-1"], "alerts run on the session in memory")
+        self.assertIsNotNone(self.store.data["pending"], "a restart can still reconcile")
+        a.unsaved_since -= si.UNSAVED_ERROR_S
+        self.assertEqual(a.account_state("c1").last_error, "save_failed")
+        self.assertEqual(self.pushes, [])
+        self.assertIsNotNone(a.retry_task, "the background writer keeps trying")
+        self.vault.fail_writes = 0
+        await asyncio.wait_for(a.retry_task, 5)
+        self.assertIsNone(a.unsaved)
+        self.assertEqual(a.state(), "ok")
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual(a.account_state("c1").last_error, "")
+        self.assertEqual(self.pushes, [])
+
     async def test_revoked_token_runs_one_gated_password_sign_in(self):
         self.fake.mfa = False
         a = self.account()
