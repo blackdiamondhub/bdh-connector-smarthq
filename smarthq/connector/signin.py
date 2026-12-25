@@ -197,6 +197,9 @@ class Account:
         self.tasks = set()
         self.started = False                # the first credential read succeeded
         self.retry_auto = False             # the last automatic sign-in failed transiently: retry when due
+        self.retry_reason, self.retry_allow = None, None   # the deferred automatic sign-in's reason and states
+        self.retry_resume = None            # "resume" | "pending": a session-record read failed; read it again
+        self.signin_unsaved = None          # (token, cred_rev, cred_gen): an automatic sign-in's unsaved token
         self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
         self.unsaved_since = None           # monotonic: when that write first failed
         self.unsaved_expired = False        # the in-memory access token ran out while it was unsaved
@@ -330,21 +333,49 @@ class Account:
                 await self._retry_due()
 
     async def _retry_due(self):
-        """Retry a sign-in whose last automatic try failed transiently (a backoff or GE-busy hold), once the
-        hold has passed and the password budgets allow; unchanged credentials, no restart needed (§1.4)."""
+        """The recovery point, run by every 60 s poll with unchanged credentials (no edit or restart needed,
+        §1.4, review round 2 item 5), always under the existing budgets:
+        - an automatic sign-in's token whose save failed: write it again (no password POST);
+        - a session-record read that failed: read it again;
+        - an automatic sign-in that failed transiently or was deferred by a hold or the password budget:
+          once the hold has passed and the budgets allow."""
+        if self.signin_unsaved is not None:
+            await self._retry_signin_save()
+            return
+        if self.retry_resume is not None and self.token is None and self.cred_mac:
+            what, self.retry_resume = self.retry_resume, None
+            if what == "pending" and self.store.data.get("pending"):
+                if await self._reconcile_pending(self.acct.get("cred_rev") or ""):
+                    return
+            await self._resume_or_gate(reason=self.acct.get("mfa_reason") or "first")
+            return
         if not self.retry_auto or self.token is not None or self.attempt is not None or not self.cred_mac:
             return
-        if self.state() not in ("starting", "refused"):
+        allowed = ("starting", "refused") + tuple(self.retry_allow or ())
+        if self.state() not in allowed:
             self.retry_auto = False
             return
         if self.finish_task is not None and not self.finish_task.done():
             return
-        if self._hold("busy") or self._hold("backoff"):
+        if self._hold("busy") or self._hold("backoff") or self._hold("locked") or self._hold("too_many"):
             return
         if self._password_refusal(self.wall()) is not None:
             return
         self.retry_auto = False
-        await self._auto_signin(reason=self.acct.get("mfa_reason") or "first")
+        reason = self.retry_reason or self.acct.get("mfa_reason") or "first"
+        allow, self.retry_reason, self.retry_allow = self.retry_allow, None, None
+        await self._auto_signin(reason=reason, allow_from=allow)
+
+    async def _retry_signin_save(self):
+        token, cred_rev, gen = self.signin_unsaved
+        if gen != self.cred_gen or cred_rev != (self.acct.get("cred_rev") or ""):
+            self.signin_unsaved = None
+            return
+        res = await self._signed_in(token, cred_rev, by_tap=False)
+        if res != "failed":
+            self.signin_unsaved = None
+        if res == "cred_changed":
+            self._spawn(self.poll())
 
     async def _saved(self, email, password, cred_rev):
         mac = self._mac(email, password) if email and password else ""
@@ -366,6 +397,7 @@ class Account:
     def _reset_for_new_creds(self, cred_rev):
         self.cred_gen += 1
         self.retry_auto = False
+        self.retry_reason = self.retry_allow = self.retry_resume = self.signin_unsaved = None
 
         def mut(d):
             d["account"] = {"cred_mac": self.cred_mac, "cred_rev": cred_rev, "state": "starting",
@@ -381,6 +413,7 @@ class Account:
     async def _drop_everything(self):
         self.cred_gen += 1
         self.token = None
+        self.signin_unsaved = self.retry_resume = None
         self._clear_unsaved()
         self._drop_challenges()
         await self._drop_attempt()
@@ -408,6 +441,12 @@ class Account:
         except _vault.Unsupported:
             self.unavailable = True
             log.warning("hub can't fence token writes; stopped")
+            return
+        except Exception as exc:
+            # The hub was busy: no password sign-in on a failed read (the token may be there); the next
+            # poll reads it again (review round 2, item 5).
+            log.info("session record read failed: %s", type(exc).__name__)
+            self.retry_resume = "resume"
             return
         token = self._token_from(rec)
         if token:
@@ -577,12 +616,18 @@ class Account:
         state = self.state()
         if state in NO_AUTO and (allow_from is None or state not in allow_from):
             return
-        if self._hold("locked") or self._hold("too_many"):
+        if self.signin_unsaved is not None:
+            # GE already gave a token that only failed to save: save it, never sign in again for it.
+            await self._retry_signin_save()
             return
-        backoff = self._hold("backoff")
-        if backoff:
-            return
-        if self._password_refusal(self.wall()) is not None:
+        if (self._hold("locked") or self._hold("too_many") or self._hold("backoff")
+                or self._password_refusal(self.wall()) is not None):
+            # Deferred by a hold or the password budget (review round 2, item 5): the poll comes back to it
+            # once the hold has passed, with the same reason; no edit or restart needed.
+            self.retry_auto = True
+            self.retry_reason, self.retry_allow = reason, allow_from
+            if self.state() == "ok":
+                self._enter("starting")
             return
         self._debit("passwords")
         await self._drop_attempt()
@@ -600,7 +645,15 @@ class Account:
             if not token:
                 self._failed_gate("refused")
                 return
-            await self._signed_in(token, self.acct.get("cred_rev") or "", by_tap=False)
+            cred_rev = self.acct.get("cred_rev") or ""
+            saved = await self._signed_in(token, cred_rev, by_tap=False)
+            if saved == "failed":
+                # The vault write failed (review round 2, item 5): keep the token in memory and write it again
+                # at the next poll, with no second password POST.
+                log.info("signed in, but the token isn't saved yet; retrying")
+                self.signin_unsaved = (token, cred_rev, self.cred_gen)
+            elif saved == "cred_changed":
+                self._spawn(self.poll())
         except guard.Refused as exc:
             keep = self._refused_walk(exc, att, by_tap=False, reason=reason)
         except GeAuthFailedError as exc:
@@ -1340,6 +1393,10 @@ class Account:
             rec = await asyncio.to_thread(self.vault.record, marker["name"])
         except _vault.Unsupported:
             self.unavailable = True
+            return True
+        except Exception as exc:
+            log.info("session record read failed: %s", type(exc).__name__)
+            self.retry_resume = "pending"   # the marker stays; the next poll reconciles it
             return True
         rev = rec.rev or 0
         if rec.value and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"]))

@@ -767,6 +767,55 @@ class CredsTests(Base):
         await a.poll()
         self.assertEqual(len(self.signins()), 2, "no retry once signed in")
 
+    # -- review round 2, item 5: recovery paths that resume under the budgets ---------------------------
+    async def test_a_failed_session_record_read_at_start_is_read_again_by_poll(self):
+        self.fake.mfa = False
+        a = self.account()
+        await a.start()
+        self.assertEqual(a.state(), "ok")
+        n, pw = self.ge_requests(), len(self.signins())
+        self.vault.fail_records = 1
+        b = self.account()
+        await b.start()
+        self.assertIsNone(b.token)
+        self.assertEqual(self.ge_requests(), n, "no password sign-in for a read that failed")
+        await b.poll()
+        self.assertEqual(b.state(), "ok")
+        self.assertTrue(b.token)
+        self.assertEqual((self.ge_requests(), len(self.signins())), (n, pw))
+
+    async def test_a_password_sign_in_deferred_by_the_budget_runs_when_it_allows(self):
+        self.fake.mfa = False
+        a = self.account()
+        await a.start()
+        self.assertEqual(len(self.signins()), 1)
+        await a.revoked()                         # GE refused the token inside the 10-minute password gap
+        self.assertEqual(len(self.signins()), 1, "deferred by the password budget")
+        self.assertNotEqual(a.state(), "ok")
+        await a.poll()
+        self.assertEqual(len(self.signins()), 1, "still inside the gap")
+        self.forget_passwords()
+        await a.poll()
+        self.assertEqual(len(self.signins()), 2, "the gap has passed: one sign-in, no edit or restart")
+        self.assertEqual(a.state(), "ok")
+        await a.poll()
+        self.assertEqual(len(self.signins()), 2)
+
+    async def test_a_token_save_that_failed_after_an_automatic_sign_in_is_written_again(self):
+        self.fake.mfa = False
+        self.vault.fail_writes = 1
+        a = self.account()
+        await a.start()
+        self.assertNotEqual(a.state(), "ok")
+        self.assertEqual(self.vault.data, {})
+        n = self.ge_requests()
+        await a.poll()
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(len(self.vault.data), 1)
+        self.assertEqual(self.ge_requests(), n, "the same token, written again: no GE request")
+        self.assertEqual(len(self.signins()), 1)
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+
     async def test_a_transient_failure_backs_off_then_retries_once(self):
         self.fake.callback = "error"      # GE redirects with an error: refused, backed off (§1.7.2)
         self.fake.mfa = False

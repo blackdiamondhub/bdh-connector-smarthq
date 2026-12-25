@@ -239,6 +239,7 @@ class FakeVault:
         self.writes = []
         self.fail_writes = 0
         self.fail_reads = 0
+        self.fail_records = 0   # session-record reads that fail (the hub busy)
         self.between_reads = None
 
     def creds(self):
@@ -270,6 +271,9 @@ class FakeVault:
     def record(self, name):
         if not self.fenced:
             raise _vault.Unsupported("old hub")
+        if self.fail_records:
+            self.fail_records -= 1
+            raise OSError("hub busy")
         return Record(self.data.get(name), self.revs.get(name), self.cred_rev)
 
     def write(self, name, value, rev, cred_rev):
