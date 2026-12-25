@@ -27,8 +27,18 @@ SPOKEN_WAIT_S = 60                    # a spoken "done" waits so a second finish
 SPOKEN_RETRY = (15, 60)
 SPOKEN_EXPIRE_S, SPOKEN_EXPIRE_BATCH_S = 180, 300
 POPUP_LATE_S = 1800
-POPUP_RETRY_S = 15                    # a pop-up the hub didn't take is tried again this often
+POPUP_RETRY_S = 15                    # a pop-up the hub is known not to have is tried again this often
+POPUP_CALL_S = 10                     # one pop-up call, connect to reply
+STRICT_READ_S = 5                     # one strict settings read at dispatch
 NO_SPEECH_LOG_S = 3600
+
+
+class Unknown(Exception):
+    """A preference the hub couldn't give just now (a strict read failed): the item waits."""
+
+
+class NotDelivered(Exception):
+    """The hub is known not to have the pop-up (nothing left, a 503 or a readable no): retry it."""
 
 
 class Hub:
@@ -39,8 +49,19 @@ class Hub:
         return ap.mine()
 
     def setting(self, key, default):
+        """May answer from the SDK's cache: used only to decide what to save when an event happens."""
         from bdh_sdk.settings import app_setting
         return app_setting(APP, key, default)
+
+    def setting_strict(self, key, default):
+        """The saved value now (no SDK cache, no last-known value); :class:`Unknown` when the hub can't say.
+        "Nothing saved" is still the default, which is the hub's answer."""
+        from bdh_sdk import settings
+        try:
+            with settings.strict(deadline=time.monotonic() + STRICT_READ_S):
+                return settings.app_setting(APP, key, default)
+        except settings.SettingsUnavailable as exc:
+            raise Unknown(key) from exc
 
     def quiet(self):
         """(quiet, enforced): quiet is None when the hub can't say."""
@@ -65,8 +86,19 @@ class Hub:
             raise NotSent()
 
     def popup(self, **kw):
-        from bdh_sdk import alerts
-        alerts.push(alerts.Alert(app=APP, **kw))
+        """Show a pop-up and wait for the hub's answer (not the SDK's fire-and-forget ``alerts.push``, whose
+        outcome is lost). Returns when the hub has it or may have it (a timeout after sending, a lost or
+        unreadable reply, a 5xx other than 503): never sent twice. Raises :class:`NotDelivered` only when
+        the hub is known not to have it: nothing left (no connection), a 503, or a readable refusal."""
+        from bdh_sdk import alerts, rpc
+        alert = alerts.Alert(app=APP, **kw)
+        try:
+            rpc.client().call("alerts.push", alert.as_dict(), deadline=time.monotonic() + POPUP_CALL_S)
+        except rpc.BrokerError as exc:
+            if exc.code == "not_installed" or not exc.maybe_sent or (exc.code == "unavailable"
+                                                                      and exc.status == 503):
+                raise NotDelivered(exc.code) from None
+            log.info("pop-up may have been shown (%s): not sent again", exc.code)
 
     def silent(self):
         from bdh_sdk import alerts
@@ -116,9 +148,12 @@ class Outbox:
         self._no_speech_logged = 0
 
     # -- settings ----------------------------------------------------------------------------------------
+    # Two kinds of read. When an event happens, what to save follows the hub's value, else the last value it
+    # gave (kept in the store), else the default: that never raises, and only runs after the event is saved.
+    # When an item is sent, the preference is read again strictly (no SDK cache, no fallback): if the hub
+    # can't say, the item waits (until it expires); if it's off, the item is dropped.
     def setting(self, key, default):
-        """The hub's value; while the hub can't answer, the last value it gave (kept in the store), else
-        ``default``. Never raises, so no event waits on the broker to be saved."""
+        """The value for deciding what to save; never raises."""
         try:
             value = self.hub.setting(key, default)
         except Exception as exc:  # BrokerError (no SDK cache yet), a timeout, an old hub
@@ -126,88 +161,112 @@ class Outbox:
             log.info("setting %s unreadable (%s): using the %s value", key, type(exc).__name__,
                      "last-known" if key in seen else "default")
             return seen.get(key, default)
+        return self._seen(key, value)
+
+    def strict(self, key, default):
+        """The value now, for sending; raises :class:`Unknown` when the hub can't say."""
+        try:
+            value = self.hub.setting_strict(key, default)
+        except Unknown:
+            raise
+        except Exception as exc:
+            raise Unknown(key) from exc
+        return self._seen(key, value)
+
+    def _seen(self, key, value):
         try:
             value = json.loads(json.dumps(value))
         except (TypeError, ValueError):
             return value
-        # Kept in memory and written with the store's next commit (every event commits): reading a setting
-        # never adds a write of its own.
+        # Kept in memory and written with the store's next commit: reading a setting never adds a write.
         with self.store.lock:
             seen = self.store.data.setdefault("settings_seen", {})
             if seen.get(key, _UNSEEN) != value:
                 seen[key] = value
         return value
 
-    def phones(self):
-        return set(_list(self.setting("phone_alerts", ["signin"])))
+    def phones(self, read=None):
+        return set(_list((read or self.setting)("phone_alerts", ["signin"])))
 
-    def speech_on(self):
-        return _bool(self.setting("announce", True)) and bool(self.speakers())
+    def speech_on(self, read=None):
+        read = read or self.setting
+        return _bool(read("announce", True)) and bool(self.speakers(read))
 
-    def speakers(self):
-        return _list(self.setting("speakers", []))
+    def speakers(self, read=None):
+        return _list((read or self.setting)("speakers", []))
 
-    def screens_on(self):
-        return _bool(self.setting("show_on_screens", True))
+    def screens_on(self, read=None):
+        return _bool((read or self.setting)("show_on_screens", True))
 
     # -- events --------------------------------------------------------------------------------------------
+    # An event is saved first, as one "plan" row written with the run update (``also``), before any broker
+    # call (review r8 item 1). Then its deliveries are worked out and saved in place of the row; a restart in
+    # between finds the row and plans it on the next tick.
     def finish(self, f, *, also=None, popup=True):
-        """An armed live finish: commit its items (with ``also(data)``, the run update, in the same write)
-        before any broker call, then try the pop-up. What is queued follows the settings as read now (live,
-        else last-known, else default); the fence checks them again when each item is sent. Returns the items."""
+        """An armed live finish. Returns the items it was planned into ([] if it was already known)."""
         now = self.wall()
         acct = f.get("account", self.account())
         if acct is None or acct != self.account():
             log.info("finish dropped: observed under other credentials")
             return []
-        base = {"type": "done", "serial": f["serial"], "binding_gen": f["gen"], "cycle": f.get("cycle"),
-                "started_at": f.get("started_at"), "finished_at": f["finished_at"], "account": acct,
-                "created_at": now, "attempts": 0, "state": "pending"}
-        erd_time = f.get("erd_time") or f["finished_at"]
-        items = []
-        if "done" in self.phones():
-            items.append(dict(base, key=f"done:{f['serial']}:{f['candidate_id']}", delivery="phone", next_at=now))
-        if self.speech_on():
-            items.append(dict(base, key=f"spoken:done:{f['serial']}:{f['candidate_id']}", delivery="spoken",
-                              next_at=now + SPOKEN_WAIT_S))
-        if popup and self.screens_on():
-            items.append(dict(base, key=f"popup:done:{f['serial']}:{f['candidate_id']}", delivery="popup",
-                              next_at=now, erd_time=erd_time))
-        return self._commit_and_show(items, also)
+        event = {"key": f"event:done:{f['serial']}:{f['candidate_id']}", "delivery": "plan", "type": "done",
+                 "serial": f["serial"], "binding_gen": f["gen"], "candidate_id": f["candidate_id"],
+                 "cycle": f.get("cycle"), "started_at": f.get("started_at"), "finished_at": f["finished_at"],
+                 "erd_time": f.get("erd_time") or f["finished_at"], "popup": bool(popup), "account": acct,
+                 "created_at": now, "attempts": 0, "next_at": now, "state": "pending"}
+        return self._save_event(event, also)
 
     def fault(self, fl, *, also=None, popup=True):
-        """A live entry into fault: {serial, gen, fault_id, code, at, erd_time}; committed like a finish."""
+        """A live entry into fault: {serial, gen, fault_id, code, at, erd_time}; saved like a finish."""
         now = self.wall()
         acct = fl.get("account", self.account())
         if acct is None or acct != self.account():
             log.info("fault dropped: observed under other credentials")
             return []
-        base = {"type": "fault", "serial": fl["serial"], "binding_gen": fl["gen"], "fault_id": fl["fault_id"],
-                "code": fl["code"], "finished_at": fl["at"], "account": acct, "created_at": now,
-                "attempts": 0, "state": "pending"}
-        erd_time = fl.get("erd_time") or fl["at"]
+        event = {"key": f"event:fault:{fl['serial']}:{fl['fault_id']}", "delivery": "plan", "type": "fault",
+                 "serial": fl["serial"], "binding_gen": fl["gen"], "fault_id": fl["fault_id"], "code": fl["code"],
+                 "finished_at": fl["at"], "erd_time": fl.get("erd_time") or fl["at"], "popup": bool(popup),
+                 "account": acct, "created_at": now, "attempts": 0, "next_at": now, "state": "pending"}
+        return self._save_event(event, also)
+
+    def _save_event(self, event, also):
+        if not self._commit([event], also):
+            return []                         # already saved or sent: planned once
+        with self.lock:
+            return self._plan(event, self.wall())
+
+    def _plan(self, event, now):
+        """Replace a saved event by its deliveries, then try any new pop-up that is due. Lock held."""
+        base = {k: v for k, v in event.items()
+                if k not in ("key", "delivery", "popup", "candidate_id", "next_at")}
+        if event["type"] == "done":
+            ident = f"{event['serial']}:{event['candidate_id']}"
+            phone_key, spoken_key, popup_key = f"done:{ident}", f"spoken:done:{ident}", f"popup:done:{ident}"
+            spoken_at = event["created_at"] + SPOKEN_WAIT_S
+        else:
+            ident = f"{event['serial']}:{event['fault_id']}"
+            phone_key, spoken_key = f"fault:{ident}", f"spoken:fault:{ident}"
+            popup_key = f"popup:fault:{ident}"
+            spoken_at = event["created_at"]
         items = []
-        if "fault" in self.phones():
-            items.append(dict(base, key=f"fault:{fl['serial']}:{fl['fault_id']}", delivery="phone", next_at=now))
+        if event["type"] in self.phones():
+            items.append(dict(base, key=phone_key, delivery="phone", next_at=event["created_at"]))
         if self.speech_on():
-            items.append(dict(base, key=f"spoken:fault:{fl['serial']}:{fl['fault_id']}", delivery="spoken",
-                              next_at=now))
-        if popup and self.screens_on():
-            items.append(dict(base, key=f"popup:fault:{fl['serial']}:{fl['fault_id']}", delivery="popup",
-                              next_at=now, erd_time=erd_time))
-        return self._commit_and_show(items, also)
+            items.append(dict(base, key=spoken_key, delivery="spoken", next_at=spoken_at))
+        if event["popup"] and self.screens_on():
+            items.append(dict(base, key=popup_key, delivery="popup", next_at=event["created_at"]))
 
-    def _commit_and_show(self, items, also):
-        """Commit first (no broker call can lose the event), then try the pop-up now; the tick retries it."""
-        self._commit(items, also)
-        shown = [i for i in items if i["delivery"] == "popup"]
-        if shown:
-            with self.lock:
-                now = self.wall()
-                for item in shown:
-                    self._popup_item(item, self._mine(), now)
+        def planned(d):
+            d["outbox"] = [i for i in d["outbox"] if i["key"] != event["key"]]
+            self.store.mark_sent(d, event["key"])
+        added = self._commit(items, planned)
+        # Only rows this plan newly saved, and only when due: never a key already sent or waiting (r8 item 2).
+        due = [i for i in added if i["delivery"] == "popup" and i["next_at"] <= now]
+        if due:
+            refs = self._mine()
+            for item in due:
+                self._popup_item(item, refs, now)
         return items
-
     def signin(self, reason, occurrence_id, cred_mac, retry_at=None, at=None):
         """A sign-in problem entered without a tap: one push, if ticked. Never spoken or popped up. The
         account's push intent for it is taken in the same write as the item (review r6 item 2)."""
@@ -229,14 +288,20 @@ class Outbox:
         return [item]
 
     def _commit(self, items, also):
+        """Save ``items`` not already pending or sent (with ``also(data)`` in the same write); returns the
+        ones newly saved."""
         def mut(d):
             if also is not None:
                 also(d)
             have = {i["key"] for i in d["outbox"]} | set(d["sent"])
+            added = []
             for it in items:
                 if it["key"] not in have:
                     d["outbox"].append(it)
-        self.store.commit(mut)
+                    have.add(it["key"])
+                    added.append(it)
+            return added
+        return self.store.commit(mut)
 
     # -- invalidation ----------------------------------------------------------------------------------------
     def drop(self, pred, why):
@@ -260,7 +325,7 @@ class Outbox:
 
     # -- the pop-up ------------------------------------------------------------------------------------------
     def _popup_item(self, item, refs, now):
-        """Send a pop-up item, or keep it for the next tick while the hub can't say or take it."""
+        """Send a pop-up item, or keep it for the next tick while the hub can't say or is known not to have it."""
         if now - item["finished_at"] > POPUP_LATE_S:
             self._remove([item["key"]])
             return
@@ -268,18 +333,26 @@ class Outbox:
         if fence == "drop":
             self._remove([item["key"]])
             return
+        fault = item["code"] if item["type"] == "fault" else None
+        if fence != "hold":
+            try:
+                speech = self.speech_on(self.strict)
+                message = None if fault else self.strict("message", texts.DEFAULT_MESSAGE)
+            except Unknown:
+                fence = "hold"
         if fence == "hold":
             self._update(item["key"], next_at=now + POPUP_RETRY_S)
             return
-        fault = item["code"] if item["type"] == "fault" else None
-        if self._popup(item["serial"], item["finished_at"], item["erd_time"], fence, fault=fault,
-                       speech=self.speech_on()):
-            self._remove([item["key"]], sent=True)
-        else:
+        result = self._popup(item["serial"], item["finished_at"], item["erd_time"], fence, fault=fault,
+                             speech=speech, message=message)
+        if result == "retry":
             self._update(item["key"], next_at=now + POPUP_RETRY_S, attempts=item["attempts"] + 1)
+        else:
+            self._remove([item["key"]], sent=result == "shown")
 
-    def _popup(self, serial, at, erd_time, name, *, fault, speech):
-        """True once the hub took it."""
+    def _popup(self, serial, at, erd_time, name, *, fault, speech, message):
+        """'shown' (the hub has it, or may have it: never sent twice), 'retry' (the hub is known not to have
+        it) or 'drop' (it can't be built)."""
         quiet, _ = self.hub.quiet()
         night = quiet is not False
         silent = self.hub.silent()
@@ -289,17 +362,21 @@ class Outbox:
             key = f"fault:{serial}:{erd_time}"
         else:
             title, tone = texts.DONE_TITLE, ""
-            message = texts.popup_done(self.setting("message", texts.DEFAULT_MESSAGE), name)
+            message = texts.popup_done(message, name)
             key = f"done:{serial}:{erd_time}"
         try:
             self.hub.popup(key=str(key), title=title, body=texts.popup_line(name, at, fault=bool(fault)),
                            message=message, tone=tone, ttl=texts.POPUP_TTL_S, sound=sound, wake=not night,
                            admins_only=False)
-        except Exception as exc:
-            log.info("pop-up not shown: %s", type(exc).__name__)
-            return False
-        return True
-
+        except NotDelivered as exc:
+            log.info("pop-up not taken (%s): retrying", exc)
+            return "retry"
+        except (TypeError, ValueError) as exc:
+            log.warning("pop-up dropped: %s", type(exc).__name__)
+            return "drop"
+        except Exception as exc:  # the request may have reached the hub: counted as shown (r8 item 3)
+            log.info("pop-up may have been shown (%s): not sent again", type(exc).__name__)
+        return "shown"
     # -- the fence -------------------------------------------------------------------------------------------
     def _mine(self):
         try:
@@ -318,21 +395,29 @@ class Outbox:
         return None
 
     def _fence(self, item, refs):
-        """'hold', 'drop' or the hub's name for the machine (or '' for sign-in items)."""
+        """'hold', 'drop' or the hub's name for the machine (or '' for sign-in items). Preferences are read
+        strictly: while the hub can't give one, the item holds (r8 item 4)."""
+        try:
+            return self._fence_read(item, refs, self.strict)
+        except Unknown as exc:
+            log.info("holding %s: setting %s unreadable", item["delivery"], exc)
+            return "hold"
+
+    def _fence_read(self, item, refs, read):
         cur = self.account()
         if cur is None:
             return "hold"     # after a restart, until the credentials are read
         if item.get("account") != cur:
             return "drop"
         if item["type"] == "signin":
-            if "signin" not in self.phones() or not self.signin_current(item["reason"], item["occurrence_id"]):
+            if "signin" not in self.phones(read) or not self.signin_current(item["reason"], item["occurrence_id"]):
                 return "drop"
             return ""
-        if item["delivery"] == "phone" and item["type"] not in self.phones():
+        if item["delivery"] == "phone" and item["type"] not in self.phones(read):
             return "drop"
-        if item["delivery"] == "spoken" and not self.speech_on():
+        if item["delivery"] == "spoken" and not self.speech_on(read):
             return "drop"
-        if item["delivery"] == "popup" and not self.screens_on():
+        if item["delivery"] == "popup" and not self.screens_on(read):
             return "drop"
         if item["serial"] in self.store.data.get("removed", []):
             return "drop"
@@ -354,6 +439,9 @@ class Outbox:
                 self._prune(now)
                 return
             refs = self._mine() if any(i["type"] != "signin" for i in due) else []
+            # A saved event not yet planned (a restart came between the two writes): plan it now.
+            for event in [i for i in due if i["delivery"] == "plan"]:
+                self._plan(event, now)
             for item in [i for i in due if i["delivery"] == "phone"]:
                 self._phone(item, refs, now)
             spoken = [i for i in due if i["delivery"] == "spoken"]
@@ -451,15 +539,26 @@ class Outbox:
             if fence == "drop":
                 self._remove([item["key"]])
                 continue
+            if fence != "hold" and item["type"] == "done":
+                try:
+                    message = self.strict("message", texts.DEFAULT_MESSAGE)
+                except Unknown:
+                    fence = "hold"
             if fence == "hold":
                 self._update(item["key"], next_at=now + SPOKEN_RETRY[0])
                 continue
             live.append(item)
             if item["type"] == "done":
-                texts_.append(texts.spoken_done(self.setting("message", texts.DEFAULT_MESSAGE), fence))
+                texts_.append(texts.spoken_done(message, fence))
             else:
                 texts_.append(texts.spoken_fault(item["code"], fence))
         if not live:
+            return
+        try:
+            speakers, volume = self.speakers(self.strict), self.strict("volume", 50)
+        except Unknown:
+            for item in live:
+                self._update(item["key"], next_at=now + SPOKEN_RETRY[0])
             return
         quiet, enforced = self.hub.quiet()
         if quiet is not False or not enforced:
@@ -475,7 +574,6 @@ class Outbox:
                 if i["key"] in keys:
                     i["state"] = "spent"
         self.store.commit(spend)  # spent before dispatch: at most once (R3-6)
-        speakers, volume = self.speakers(), self.setting("volume", 50)
         # Each announcement settles only its own items: one that was played (or whose reply was lost) is
         # done; one proven not sent goes back for a retry, without repeating the ones already said.
         for text, idx in texts.batch_spoken_groups(texts_):

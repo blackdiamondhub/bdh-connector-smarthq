@@ -25,34 +25,45 @@ class FakeHub:
         self.phones, self.spoken, self.popups = [], [], []
         self.mine_calls = 0
         self.down = False          # the broker is unreachable and the SDK has nothing cached: every call raises
-        self.popup_fail = 0
+        self.settings_down = False  # only fresh settings reads fail; the SDK's cache still answers setting()
+        self.popup_fail = 0         # the hub is known not to have it (NotDelivered)
+        self.popup_lost = 0         # the hub took it, but the reply was lost
+        self.on_call = None         # called with the method name before every broker call
 
-    def _up(self):
+    def _up(self, name=""):
+        if self.on_call is not None:
+            self.on_call(name)
         if self.down:
             raise ConnectionError("broker down")
 
     def mine(self):
-        self._up()
+        self._up("mine")
         self.mine_calls += 1
         if self.refs is None:
             raise OSError("hub busy")
         return list(self.refs)
 
     def setting(self, key, default):
-        self._up()
+        self._up("setting")
+        return self.settings.get(key, default)
+
+    def setting_strict(self, key, default):
+        self._up("setting_strict")
+        if self.settings_down:
+            raise ob.Unknown(key)
         return self.settings.get(key, default)
 
     def quiet(self):
-        self._up()
+        self._up("quiet")
         return self.q
 
     def phone(self, title, message, key, priority):
-        self._up()
+        self._up("phone")
         self.phones.append((title, message, key, priority))
         return self.phone_ok
 
     def announce(self, text, speakers, volume):
-        self._up()
+        self._up("announce")
         if self.not_sent:
             self.not_sent -= 1
             raise ob.NotSent()
@@ -60,14 +71,17 @@ class FakeHub:
         return {s: "played" for s in speakers}
 
     def popup(self, **kw):
-        self._up()
+        self._up("popup")
         if self.popup_fail:
             self.popup_fail -= 1
-            raise TimeoutError("no reply")
+            raise ob.NotDelivered("unavailable")
         self.popups.append(kw)
+        if self.popup_lost:
+            self.popup_lost -= 1
+            raise TimeoutError("no reply")
 
     def silent(self):
-        self._up()
+        self._up("silent")
         return "none"
 
 
@@ -536,6 +550,215 @@ class BrokerDownTests(Base):
         self.hub.down = False
         self.tick_until(self.clock.t + 30)
         self.assertEqual(len(self.hub.popups), 1, "too late to show")
+        self.assertEqual(self.store.data["outbox"], [])
+
+
+class Crash(BaseException):
+    """The process dies here (nothing in the outbox catches it)."""
+
+
+class SaveFirstTests(Base):
+    """Review r8 item 1: an event and its run update are on disk before the first broker call."""
+
+    def fault_event(self):
+        return {"serial": "SA000001N", "gen": 3, "fault_id": "f1", "code": "laundry_fault", "at": self.clock.t,
+                "erd_time": "2026-12-21T21:30:00.000Z"}
+
+    def first_call_sees(self, run):
+        seen = []
+
+        def look(name):
+            if not seen:
+                seen.append((name, Store(self.store.path).data))
+        self.hub.on_call = look
+        run()
+        self.hub.on_call = None
+        (name, disk), = seen
+        return name, disk
+
+    def test_finish_is_saved_before_the_first_broker_call(self):
+        name, disk = self.first_call_sees(
+            lambda: self.box.finish(fin(at=self.clock.t), also=lambda d: d.__setitem__("run_marker", "c1")))
+        self.assertEqual(disk.get("run_marker"), "c1", f"run update not saved before {name}")
+        self.assertEqual([i["key"] for i in disk["outbox"]], ["event:done:SA000001N:c1"])
+
+    def test_fault_is_saved_before_the_first_broker_call(self):
+        name, disk = self.first_call_sees(
+            lambda: self.box.fault(self.fault_event(), also=lambda d: d.__setitem__("run_marker", "f1")))
+        self.assertEqual(disk.get("run_marker"), "f1", f"run update not saved before {name}")
+        self.assertEqual([i["key"] for i in disk["outbox"]], ["event:fault:SA000001N:f1"])
+
+    def test_a_restart_during_the_settings_read_loses_nothing(self):
+        def die(name):
+            raise Crash(name)
+        self.hub.on_call = die
+        with self.assertRaises(Crash):
+            self.box.finish(fin(at=self.clock.t), also=lambda d: d.__setitem__("run_marker", "c1"))
+        self.hub.on_call = None
+        self.store = Store(self.store.path)
+        self.box = self.outbox(self.store)
+        self.assertEqual(self.store.data.get("run_marker"), "c1")
+        self.tick_until(self.clock.t + 120)
+        self.assertEqual([k for _, _, k, _ in self.hub.phones], ["done:SA000001N:c1"])
+        self.assertEqual(len(self.hub.spoken), 1)
+        self.assertEqual(len(self.hub.popups), 1)
+        self.assertEqual(self.store.data["outbox"], [])
+        self.assertEqual(self.box.finish(fin(at=self.clock.t)), [], "the same finish isn't planned twice")
+        self.tick_until(self.clock.t + 120)
+        self.assertEqual((len(self.hub.phones), len(self.hub.spoken), len(self.hub.popups)), (1, 1, 1))
+
+
+class PopupDedupeTests(Base):
+    """Review r8 item 2: only pop-ups newly saved by this event, and due, are shown at once."""
+
+    def setUp(self):
+        super().setUp()
+        self.hub.settings["announce"] = False
+        self.hub.settings["phone_alerts"] = []
+
+    def test_a_key_already_sent_is_not_shown_again(self):
+        self.store.commit(lambda d: d["sent"].append("popup:done:SA000001N:c1"))
+        self.finish()
+        self.tick_until(self.clock.t + 60)
+        self.assertEqual(self.hub.popups, [])
+
+    def test_a_pending_key_not_yet_due_waits_for_its_retry(self):
+        now = self.clock.t
+        row = {"key": "popup:done:SA000001N:c1", "delivery": "popup", "type": "done", "serial": "SA000001N",
+               "binding_gen": 3, "finished_at": now, "erd_time": "2026-12-21T21:16:17.000Z",
+               "account": self.acct, "created_at": now, "attempts": 1, "next_at": now + ob.POPUP_RETRY_S,
+               "state": "pending"}
+        self.store.commit(lambda d: d["outbox"].append(row))
+        self.finish()
+        self.assertEqual(self.hub.popups, [], "not before its retry is due")
+        self.tick_until(now + ob.POPUP_RETRY_S + 1)
+        self.assertEqual(len(self.hub.popups), 1)
+        self.tick_until(self.clock.t + 60)
+        self.assertEqual(len(self.hub.popups), 1)
+
+
+class PopupOutcomeTests(Base):
+    """Review r8 item 3: retry only when the hub is known not to have the pop-up."""
+
+    def test_hub_accepted_reply_lost_is_one_alert_no_retry(self):
+        self.hub.settings["announce"] = False
+        self.hub.popup_lost = 1
+        self.finish()
+        self.tick_until(self.clock.t + ob.POPUP_LATE_S + 60, step=15)
+        self.assertEqual(len(self.hub.popups), 1)
+        self.assertNotIn("popup:done:SA000001N:c1", [i["key"] for i in self.store.data["outbox"]])
+        self.assertIn("popup:done:SA000001N:c1", self.store.data["sent"])
+
+    def test_known_not_delivered_is_retried(self):
+        self.hub.settings["announce"] = False
+        self.hub.popup_fail = 2
+        self.finish()
+        self.assertEqual(self.hub.popups, [])
+        self.tick_until(self.clock.t + 2 * ob.POPUP_RETRY_S + 2)
+        self.assertEqual(len(self.hub.popups), 1)
+
+    def call_real_popup(self, exc):
+        from unittest import mock
+        from bdh_sdk import rpc
+        calls = []
+
+        class Client:
+            def call(self, op, payload=None, *, timeout=None, deadline=None):
+                calls.append((op, payload, deadline))
+                if exc is not None:
+                    raise exc
+
+        with mock.patch.object(rpc, "client", lambda: Client()):
+            try:
+                ob.Hub().popup(key="done:SA000001N:t", title="Laundry done", body="b", message="m", tone="",
+                               ttl=15, sound=None, wake=True, admins_only=False)
+                outcome = "shown"
+            except ob.NotDelivered:
+                outcome = "retry"
+        (op, payload, deadline), = calls
+        self.assertEqual(op, "alerts.push")
+        self.assertEqual((payload["app"], payload["key"]), (ob.APP, "done:SA000001N:t"))
+        self.assertIsNotNone(deadline)
+        return outcome
+
+    def test_real_hub_popup_classifies_broker_errors(self):
+        from bdh_sdk.rpc import BrokerError
+        cases = [
+            (None, "shown"),
+            (BrokerError("timed out", "timeout", maybe_sent=True), "shown"),          # sent, reply lost
+            (BrokerError("bad reply", "error", status=200, maybe_sent=True), "shown"),
+            (BrokerError("bad gateway", "unavailable", status=502, maybe_sent=True), "shown"),
+            (BrokerError("busy", "unavailable", status=503, maybe_sent=True), "retry"),
+            (BrokerError("refused", "unavailable", maybe_sent=False), "retry"),        # never connected
+            (BrokerError("no", "forbidden", status=403, maybe_sent=False), "retry"),   # a readable no
+            (BrokerError("bdh_sdk.rpc is not installed", "not_installed"), "retry"),
+        ]
+        for exc, want in cases:
+            with self.subTest(exc=exc and (exc.code, exc.status, exc.maybe_sent)):
+                self.assertEqual(self.call_real_popup(exc), want)
+
+
+class StrictDispatchTests(Base):
+    """Review r8 item 4: at send time, preferences are read fresh; unreadable holds, off drops."""
+
+    def test_settings_unreadable_while_delivery_works_holds(self):
+        self.hub.settings["announce"] = False
+        self.hub.settings_down = True
+        self.finish()                              # planned from the SDK's (cached) answer
+        self.assertEqual(self.hub.popups, [], "no pop-up yet")
+        self.tick_until(self.clock.t + 120)
+        self.assertEqual(self.hub.popups, [])
+        self.assertEqual(self.hub.phones, [])
+        self.assertEqual(sorted(i["delivery"] for i in self.store.data["outbox"]), ["phone", "popup"])
+        self.hub.settings_down = False
+        self.tick_until(self.clock.t + 20)
+        self.assertEqual(len(self.hub.popups), 1)
+        self.assertEqual(len(self.hub.phones), 1)
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_settings_down_at_finish_then_back_shows_at_once(self):
+        self.hub.settings["announce"] = False
+        self.hub.settings["phone_alerts"] = []
+        self.hub.settings_down = True
+        self.finish()
+        self.assertEqual(self.hub.popups, [], "no pop-up yet")
+        self.hub.settings_down = False
+        self.tick_until(self.clock.t + ob.POPUP_RETRY_S + 1)
+        self.assertEqual(len(self.hub.popups), 1)
+
+    def test_held_until_late_then_dropped(self):
+        self.hub.settings["announce"] = False
+        self.hub.settings["phone_alerts"] = []
+        self.hub.settings_down = True
+        self.finish()
+        self.tick_until(self.clock.t + ob.POPUP_LATE_S + 30, step=15)
+        self.hub.settings_down = False
+        self.tick_until(self.clock.t + 30)
+        self.assertEqual(self.hub.popups, [])
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_spoken_waits_for_a_fresh_read(self):
+        self.hub.settings["phone_alerts"] = []
+        self.hub.settings["show_on_screens"] = False
+        self.finish()
+        self.hub.settings_down = True
+        self.tick_until(self.clock.t + 90)
+        self.assertEqual(self.hub.spoken, [])
+        self.hub.settings_down = False
+        self.hub.settings["volume"] = 70           # what is said follows the value read now
+        self.tick_until(self.clock.t + 20)
+        (_, speakers, volume), = self.hub.spoken
+        self.assertEqual((speakers, volume), (("sonos:1",), 70))
+
+    def test_a_popup_turned_off_meanwhile_is_dropped(self):
+        self.hub.settings["announce"] = False
+        self.hub.settings["phone_alerts"] = []
+        self.hub.settings_down = True
+        self.finish()
+        self.hub.settings["show_on_screens"] = False
+        self.hub.settings_down = False
+        self.tick_until(self.clock.t + 20)
+        self.assertEqual(self.hub.popups, [])
         self.assertEqual(self.store.data["outbox"], [])
 
 
