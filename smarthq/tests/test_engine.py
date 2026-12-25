@@ -178,6 +178,61 @@ class Boundaries(unittest.TestCase):
         self.assertEqual(kinds(out, "snapshot"), [("snapshot", "D828C9000001")])
         self.assertNotIn("SA000001N", self.e.candidates)
 
+    def in_flight(self):
+        """A snapshot asked for on this connection whose reply hasn't arrived."""
+        m = self.e.machines["D828C9000001"]
+        m.snap_conn = None
+        out = self.e.on_list(1, [item("D828C9000001")])
+        self.assertEqual(kinds(out, "snapshot"), [("snapshot", "D828C9000001")])
+        self.assertIsNotNone(m.pending)
+        return m
+
+    def test_rebind_with_a_snapshot_in_flight_discards_the_late_reply(self):
+        m = self.in_flight()
+        out = self.e.set_bindings({"SA000001N": 8})
+        self.assertEqual(kinds(out, "snapshot"), [], "no second request under the same ID while one is out")
+        # The late reply to the old request (asked under binding 7) shows a run: it must not be taken.
+        out = self.e.on_snapshot(1, "D828C9000001", snap("02"))
+        self.assertEqual(kinds(out, "snapshot"), [("snapshot", "D828C9000001")], "asked again after the drain")
+        self.assertNotIn("SA000001N", self.e.candidates)
+        self.assertEqual(kinds(out, "report"), [])
+        # The reply to the new request is taken, under the new binding.
+        out = self.e.on_snapshot(1, "D828C9000001", snap("02"))
+        self.assertEqual(self.e.candidates["SA000001N"].gen, 8)
+        self.assertEqual(kinds(out, "report"), [("report", "SA000001N")])
+        self.assertFalse(m.reask)
+
+    def test_two_rebinds_in_flight_still_one_request(self):
+        self.in_flight()
+        out = self.e.set_bindings({"SA000001N": 8}) + self.e.set_bindings({"SA000001N": 9})
+        self.assertEqual(kinds(out, "snapshot"), [])
+        out = self.e.on_snapshot(1, "D828C9000001", snap("02"))
+        self.assertEqual(kinds(out, "snapshot"), [("snapshot", "D828C9000001")])
+        self.e.on_snapshot(1, "D828C9000001", snap("02"))
+        self.assertEqual(self.e.candidates["SA000001N"].gen, 9)
+
+    def test_buffer_overflow_in_flight_discards_the_late_reply(self):
+        from smarthq.connector.engine import BUFFER_MAX
+        m = self.in_flight()
+        out = []
+        for i in range(BUFFER_MAX + 1):
+            out += self.e.on_delta(1, "D828C9000001", d.SUB_CYCLE, "%02X" % (i % 5), None)
+        self.assertEqual(kinds(out, "snapshot"), [])
+        self.assertTrue(m.reask)
+        out = self.e.on_snapshot(1, "D828C9000001", snap("02"))
+        self.assertEqual(kinds(out, "snapshot"), [("snapshot", "D828C9000001")])
+        self.assertNotIn("SA000001N", self.e.candidates)
+
+    def test_a_gap_clears_the_drain(self):
+        m = self.in_flight()
+        self.e.set_bindings({"SA000001N": 8})
+        self.e.gap()
+        self.assertFalse(m.reask)
+        self.e.connected(2)
+        out = self.e.on_list(2, [item("D828C9000001")])
+        self.assertEqual(kinds(out, "snapshot"), [("snapshot", "D828C9000001")])
+        self.e.on_snapshot(2, "D828C9000001", snap("02"))
+        self.assertEqual(self.e.candidates["SA000001N"].gen, 8)
     def test_removed_after_two_lists(self):
         self.assertEqual(kinds(self.e.on_list(1, []), "removed"), [])
         self.assertEqual(kinds(self.e.on_list(1, []), "removed"), [("removed", "SA000001N")])

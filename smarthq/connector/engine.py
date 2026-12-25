@@ -66,6 +66,7 @@ class Machine:
     last_change: float | None = None
     fault: dict | None = None
     gave_up: str = ""                 # "offline" | "unknown": the one report was made; no more until fresh
+    reask: bool = False               # the in-flight reply is out of date: discard it, then ask again
 
 
 class Engine:
@@ -111,6 +112,16 @@ class Engine:
         m.pending = (self.conn, self.bindings.get(m.serial), self.clock(), m.serial)
         out.append(("snapshot", m.mac))
 
+    def _reask(self, m, out):
+        """A fresh snapshot is needed. The request ID is fixed per machine (``{mac}-allErd``), so while one
+        is in flight on this connection a second can't be told apart from it: let the old reply drain, discard
+        it, then ask again (one outstanding request per machine, always)."""
+        if m.pending is not None and m.pending[0] == self.conn and self.conn is not None:
+            m.reask = True
+            return
+        m.pending, m.reask = None, False
+        self._ask(m, out)
+
     # -- the hub's bindings ------------------------------------------------------------------------
 
     def set_bindings(self, gens):
@@ -125,8 +136,7 @@ class Engine:
                 m = self.by_serial(serial)
                 if m is not None and self.conn is not None:
                     m.snap_conn = None
-                    m.pending = None
-                    self._ask(m, out)
+                    self._reask(m, out)
         self.bindings = dict(gens)
         return out
 
@@ -148,7 +158,7 @@ class Engine:
         for serial in list(self.candidates):
             self._clear(serial, "gap")
         for m in self.machines.values():
-            m.snap_conn, m.pending, m.buffer = None, None, []
+            m.snap_conn, m.pending, m.buffer, m.reask = None, None, [], False
         self.conn = None
         return []
 
@@ -200,6 +210,11 @@ class Engine:
             return out
         asked_gen, asked_serial = m.pending[1], m.pending[3]
         m.pending = None
+        if m.reask:
+            m.reask = False
+            log.info("snapshot discarded: asked for before a rebind or a lost delta")
+            self._ask(m, out)
+            return out
         values, times = {}, {}
         for it in items or ():
             erd = d.norm_erd(it.get("erd"))
@@ -243,8 +258,7 @@ class Engine:
             m.buffer.append((erd, value, at))
             if len(m.buffer) > BUFFER_MAX:
                 m.buffer = []
-                m.pending = None
-                self._ask(m, out)
+                self._reask(m, out)
             return out
         now = self.clock()
         m.values[erd], m.times[erd], m.last_change = value, at, now
