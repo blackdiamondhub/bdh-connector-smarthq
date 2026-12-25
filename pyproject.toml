@@ -27,6 +27,7 @@ smarthq = "smarthq.plugin:spec"
 
 [tool.setuptools.packages.find]
 include = ["smarthq", "smarthq.*"]
+exclude = ["gates", "gates.*"]   # the §5.3 gate harness is never shipped (gates/README.md)
 
 [tool.setuptools.package-data]
 smarthq = ["tests/fixtures/*.json"]
