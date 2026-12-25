@@ -56,7 +56,7 @@ class Worker:
         self.account = Account(self.store, vault, session_kw=self.session_kw, mono=mono, wall=wall,
                                on_token=self._on_token, on_signed_out=self._stop_client,
                                notify=self._notify_signin, machines=self._account_machines)
-        self.outbox = Outbox(self.store, hub, wall=wall, cred_gen=lambda: self.account.cred_gen,
+        self.outbox = Outbox(self.store, hub, wall=wall, account=self.account.fence,
                              signin_current=self._signin_current, fault_current=self._fault_current)
         self.queue = None
         self.client = None
@@ -253,7 +253,8 @@ class Worker:
             elif what == "finish":
                 await self._finish(a[1])
             elif what == "fault":
-                await self._io(self.outbox.fault, a[1])
+                if self._inventory_current():
+                    await self._io(self.outbox.fault, dict(a[1], account=self.account.fence()))
             elif what == "signal":
                 await self._signal(a[1], a[2])
             elif what == "recycle":
@@ -262,6 +263,10 @@ class Worker:
                     await c.recycle()
 
     async def _finish(self, f):
+        if not self._inventory_current():
+            log.info("finish dropped: machine list from other credentials")
+            return
+        f = dict(f, account=self.account.fence())
         serial = f["serial"]
 
         def run_update(dd):
@@ -294,6 +299,7 @@ class Worker:
 
     def _forget_inventory(self):
         self.engine.forget_inventory()
+        self.outbox.drop_account()
         self.signals.clear()
         self.inv_account = None
         if hasattr(self, "_registered"):

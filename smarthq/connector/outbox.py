@@ -87,12 +87,14 @@ def _bool(v):
 
 
 class Outbox:
-    def __init__(self, store, hub=None, *, wall=time.time, cred_gen=lambda: 0, signin_current=None,
+    def __init__(self, store, hub=None, *, wall=time.time, account=lambda: "", signin_current=None,
                  fault_current=None):
         self.store = store
         self.hub = hub or Hub()
         self.wall = wall
-        self.cred_gen = cred_gen
+        # The durable account fence: the epoch of the signed-in credentials (persisted, new on every
+        # credential change, the same across restarts), or None while it isn't known yet (hold).
+        self.account = account
         self.signin_current = signin_current or (lambda reason, occ: True)
         self.fault_current = fault_current or (lambda serial, fault_id: True)
         self.lock = threading.Lock()
@@ -116,8 +118,12 @@ class Outbox:
         """An armed live finish: commit its items (with ``also(data)``, the run update, in the same write),
         then the pop-up. Returns the committed items."""
         now = self.wall()
+        acct = f.get("account", self.account())
+        if acct is None or acct != self.account():
+            log.info("finish dropped: observed under other credentials")
+            return []
         base = {"type": "done", "serial": f["serial"], "binding_gen": f["gen"], "cycle": f.get("cycle"),
-                "started_at": f.get("started_at"), "finished_at": f["finished_at"], "cred_gen": self.cred_gen(),
+                "started_at": f.get("started_at"), "finished_at": f["finished_at"], "account": acct,
                 "created_at": now, "attempts": 0, "state": "pending"}
         items = []
         if "done" in self.phones():
@@ -129,14 +135,18 @@ class Outbox:
         self._commit(items, also)
         if popup and self.screens_on():
             self._popup(f["serial"], f["gen"], f["finished_at"], f.get("erd_time") or f["finished_at"],
-                        fault=None, speech=speak)
+                        fault=None, speech=speak, account=acct)
         return items
 
     def fault(self, fl, *, also=None, popup=True):
         """A live entry into fault: {serial, gen, fault_id, code, at, erd_time}."""
         now = self.wall()
+        acct = fl.get("account", self.account())
+        if acct is None or acct != self.account():
+            log.info("fault dropped: observed under other credentials")
+            return []
         base = {"type": "fault", "serial": fl["serial"], "binding_gen": fl["gen"], "fault_id": fl["fault_id"],
-                "code": fl["code"], "finished_at": fl["at"], "cred_gen": self.cred_gen(), "created_at": now,
+                "code": fl["code"], "finished_at": fl["at"], "account": acct, "created_at": now,
                 "attempts": 0, "state": "pending"}
         items = []
         if "fault" in self.phones():
@@ -148,7 +158,7 @@ class Outbox:
         self._commit(items, also)
         if popup and self.screens_on():
             self._popup(fl["serial"], fl["gen"], fl["at"], fl.get("erd_time") or fl["at"], fault=fl["code"],
-                        speech=speak)
+                        speech=speak, account=acct)
         return items
 
     def signin(self, reason, occurrence_id, cred_mac, retry_at=None):
@@ -158,7 +168,7 @@ class Outbox:
             return []
         now = self.wall()
         item = {"key": f"signin:{reason}:{cred_mac}:{occurrence_id}", "delivery": "phone", "type": "signin",
-                "reason": reason, "occurrence_id": occurrence_id, "retry_at": retry_at, "cred_gen": self.cred_gen(),
+                "reason": reason, "occurrence_id": occurrence_id, "retry_at": retry_at, "account": self.account(),
                 "created_at": now, "attempts": 0, "next_at": now, "state": "pending"}
         self._commit([item], None)
         log.info("signin stopped: %s", reason)
@@ -189,13 +199,19 @@ class Outbox:
         self.drop(lambda i: i.get("serial") == serial, why)
 
     def drop_account(self):
-        self.drop(lambda i: i.get("cred_gen") != self.cred_gen(), "account changed")
+        cur = self.account()
+        if cur is None:
+            return
+        self.drop(lambda i: i.get("account") != cur, "account changed")
 
     # -- the pop-up ------------------------------------------------------------------------------------------
-    def _popup(self, serial, gen, at, erd_time, *, fault, speech):
+    def _popup(self, serial, gen, at, erd_time, *, fault, speech, account):
         now = self.wall()
         if now - at > POPUP_LATE_S:
             return False
+        cur = self.account()
+        if cur is None or account != cur:
+            return False      # observed under other credentials, or the account isn't known yet
         refs = self._mine()
         ref = self._ref(refs, serial, gen)
         if ref is None:
@@ -240,7 +256,10 @@ class Outbox:
 
     def _fence(self, item, refs):
         """'hold', 'drop' or the hub's name for the machine (or '' for sign-in items)."""
-        if item.get("cred_gen") != self.cred_gen():
+        cur = self.account()
+        if cur is None:
+            return "hold"     # after a restart, until the credentials are read
+        if item.get("account") != cur:
             return "drop"
         if item["type"] == "signin":
             if "signin" not in self.phones() or not self.signin_current(item["reason"], item["occurrence_id"]):
@@ -390,29 +409,35 @@ class Outbox:
                     i["state"] = "spent"
         self.store.commit(spend)  # spent before dispatch: at most once (R3-6)
         speakers, volume = self.speakers(), self.hub.setting("volume", 50)
-        for text in texts.batch_spoken(texts_):
+        # Each announcement settles only its own items: one that was played (or whose reply was lost) is
+        # done; one proven not sent goes back for a retry, without repeating the ones already said.
+        for text, idx in texts.batch_spoken_groups(texts_):
+            mine = [live[i] for i in idx]
             try:
                 result = self.hub.announce(text, speakers, volume)
             except NotSent:
-                retry = [i for i in live if i["attempts"] < len(SPOKEN_RETRY)]
+                retry = [i for i in mine if i["attempts"] < len(SPOKEN_RETRY)]
+                retry_keys = {r["key"]: r for r in retry}
 
                 def restore(d):
                     for i in d["outbox"]:
-                        for r in retry:
-                            if i["key"] == r["key"]:
-                                i["state"] = "pending"
-                                i["next_at"] = now + SPOKEN_RETRY[r["attempts"]]
-                                i["attempts"] = r["attempts"] + 1
+                        r = retry_keys.get(i["key"])
+                        if r is not None:
+                            i["state"] = "pending"
+                            i["next_at"] = now + SPOKEN_RETRY[r["attempts"]]
+                            i["attempts"] = r["attempts"] + 1
                 self.store.commit(restore)
-                return
+                self._remove([i["key"] for i in mine if i["key"] not in retry_keys])
+                continue
             except Exception as exc:
                 log.info("announcement failed: %s", type(exc).__name__)
+                self._remove([i["key"] for i in mine], sent=True)
                 continue
             if isinstance(result, dict):
                 for spk, status in sorted(result.items()):
                     if status != "played":
                         log.info("speaker %s: %s", spk, status)
-        self._remove(keys, sent=True)
+            self._remove([i["key"] for i in mine], sent=True)
 
     def _prune(self, now):
         stale = [i["key"] for i in self.store.data["outbox"] if i["state"] == "spent"

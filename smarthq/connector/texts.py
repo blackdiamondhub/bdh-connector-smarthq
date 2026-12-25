@@ -97,6 +97,21 @@ def popup_fault(code, machine):
     return cut(FAULT_SPOKEN[code].replace("{machine}", machine), MAX_POPUP_MESSAGE, "pop-up fault")
 
 
+def batch_spoken_groups(texts):
+    """``batch_spoken`` with, for each announcement, the indexes of the input texts it says: so a batch
+    split by the TTS limit can retry only the announcements that weren't played."""
+    order = {}
+    for i, t in enumerate(texts):
+        order.setdefault(t, []).append(i)
+    uniq = list(order)
+    if not uniq:
+        return []
+    joined = " ".join(uniq)
+    if len(joined) <= MAX_TTS_TEXT:
+        return [(joined, [i for t in uniq for i in order[t]])]
+    return [(t, order[t]) for t in uniq]
+
+
 def batch_spoken(texts):
     """Texts of one coalesced announcement: identical ones said once, in order; returns a list of
     announcements (one, or more if joining them would pass the TTS limit)."""

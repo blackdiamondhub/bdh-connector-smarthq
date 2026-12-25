@@ -73,11 +73,14 @@ class Base(unittest.TestCase):
         self.clock = Clock()
         self.hub = FakeHub()
         self.store = Store(os.path.join(tempfile.mkdtemp(), "s.json"))
-        self.gen = 0
+        self.acct = "epoch-1"
         self.current = {"fault": True, "signin": True}
-        self.box = ob.Outbox(self.store, self.hub, wall=self.clock, cred_gen=lambda: self.gen,
-                             signin_current=lambda r, o: self.current["signin"],
-                             fault_current=lambda s, f: self.current["fault"])
+        self.box = self.outbox(self.store)
+
+    def outbox(self, store):
+        return ob.Outbox(store, self.hub, wall=self.clock, account=lambda: self.acct,
+                         signin_current=lambda r, o: self.current["signin"],
+                         fault_current=lambda s, f: self.current["fault"])
 
     def tick_until(self, t, step=1):
         while self.clock.t < t:
@@ -199,9 +202,57 @@ class FenceTests(Base):
 
     def test_account_change_drops(self):
         self.finish()
-        self.gen = 1
+        self.acct = "epoch-2"
         self.box.tick()
         self.assertEqual(self.hub.phones, [])
+
+    def restart(self):
+        """A full worker restart: a new Store read from disk and a new Outbox."""
+        self.store = Store(self.store.path)
+        self.box = self.outbox(self.store)
+
+    def test_restart_without_a_credential_change_delivers(self):
+        self.hub.settings["announce"] = False
+        self.hub.phone_ok = False
+        self.finish()
+        self.box.tick()
+        self.hub.phone_ok = True
+        self.restart()
+        self.acct = None                 # the credentials aren't read yet: hold, don't drop
+        self.tick_until(self.clock.t + 20)
+        self.assertEqual(len(self.hub.phones), 1)
+        self.assertEqual(len(self.store.data["outbox"]), 1)
+        self.acct = "epoch-1"            # same credentials: same persisted epoch
+        self.tick_until(self.clock.t + 20)
+        self.assertEqual(len(self.hub.phones), 2)
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_restart_with_a_credential_change_drops(self):
+        self.hub.settings["announce"] = False
+        self.hub.phone_ok = False
+        self.finish()
+        self.box.tick()
+        self.hub.phone_ok = True
+        self.restart()
+        self.acct = "epoch-2"
+        self.tick_until(self.clock.t + 20)
+        self.assertEqual(len(self.hub.phones), 1, "only the attempt before the restart")
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_a_finish_from_other_credentials_is_not_queued_or_popped_up(self):
+        f = dict(fin(at=self.clock.t), account="epoch-0")
+        self.assertEqual(self.box.finish(f), [])
+        self.assertEqual(self.store.data["outbox"], [])
+        self.assertEqual(self.hub.popups, [])
+        fl = {"serial": "SA000001N", "gen": 3, "fault_id": "f1", "code": "drain_timeout", "at": self.clock.t,
+              "account": "epoch-0"}
+        self.assertEqual(self.box.fault(fl), [])
+        self.assertEqual(self.hub.popups, [])
+
+    def test_popup_needs_a_known_account(self):
+        self.acct = None
+        self.box.finish(dict(fin(at=self.clock.t), account="epoch-1"))
+        self.assertEqual(self.hub.popups, [])
 
     def test_removed_machine_drops(self):
         self.finish()
@@ -282,6 +333,35 @@ class SpokenTests(Base):
         self.box.tick()
         self.assertEqual(self.hub.spoken[0][0], "The laundry cycle on BDL Left stopped: the water didn't drain.")
 
+    def test_split_announcement_retries_only_the_unplayed_part(self):
+        self.hub.settings["phone_alerts"] = []
+        self.hub.settings["message"] = "The laundry cycle on {machine} has completed. " + "Please empty it. " * 6
+        self.finish()
+        self.finish(serial="SA000002N", gen=1, cid="c2")
+        calls = []
+        orig = self.hub.announce
+
+        def first_plays_second_not_sent(text, speakers, volume):
+            calls.append(text)
+            if len(calls) == 2:
+                raise ob.NotSent()
+            return orig(text, speakers, volume)
+        self.hub.announce = first_plays_second_not_sent
+        self.tick_until(self.clock.t + 61)
+        self.assertEqual(len(calls), 2, "the batch was split by the TTS limit")
+        self.assertIn("BDL Left", self.hub.spoken[0][0])
+        left = [i for i in self.store.data["outbox"] if i["serial"] == "SA000001N"]
+        right = [i for i in self.store.data["outbox"] if i["serial"] == "SA000002N"]
+        self.assertEqual(left, [], "the played part is settled")
+        self.assertEqual(len(right), 1)
+        self.assertEqual((right[0]["state"], right[0]["attempts"]), ("pending", 1))
+        self.tick_until(self.clock.t + 20)
+        self.assertEqual(len(self.hub.spoken), 2)
+        self.assertIn("BDL Right", self.hub.spoken[1][0])
+        self.assertNotIn("BDL Left", self.hub.spoken[1][0], "what was played isn't said again")
+        self.tick_until(self.clock.t + 300)
+        self.assertEqual(len(self.hub.spoken), 2)
+
     def test_no_speakers_no_items(self):
         self.hub.settings["speakers"] = []
         self.hub.settings["phone_alerts"] = []
@@ -359,6 +439,9 @@ class TextTests(unittest.TestCase):
         self.assertEqual(texts.batch_spoken(["a", "a", "b"]), ["a b"])
         long = ["x" * 150, "y" * 150]
         self.assertEqual(texts.batch_spoken(long), long)
+        self.assertEqual(texts.batch_spoken_groups(["a", "a", "b"]), [("a b", [0, 1, 2])])
+        self.assertEqual(texts.batch_spoken_groups(["x" * 150, "y" * 150, "x" * 150]),
+                         [("x" * 150, [0, 2]), ("y" * 150, [1])])
 
     def test_times(self):
         self.assertEqual(texts.duration(59), "1 min")

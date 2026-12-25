@@ -129,3 +129,76 @@ class InventoryFenceTests(WorkerBase):
         self.assertEqual(self.store.data["nicknames"], {})
         self.assertIsNone(self.store.data["inventory_account"])
         w.io.shutdown(wait=False)
+
+
+class RestartFenceTests(unittest.IsolatedAsyncioTestCase):
+    """Review item 8: the alert fence is durable: a worker restart with the same credentials delivers what
+    is pending; one with other credentials drops it; nothing is decided before the credentials are read."""
+
+    async def asyncSetUp(self):
+        from smarthq.tests.test_outbox import FakeHub
+        self.path = os.path.join(tempfile.mkdtemp(), "smarthq.json")
+        self.hub = FakeHub()
+        self.hub.settings["announce"] = False
+        self.hub.settings["phone_alerts"] = ["done"]
+        self.workers = []
+
+    async def asyncTearDown(self):
+        for w in self.workers:
+            await w.account.close()
+            w.io.shutdown(wait=False)
+
+    async def worker(self, vault, start=True):
+        store = Store(self.path)
+        # No GE request from these tests: the automatic sign-in is held off.
+        store.commit(lambda d: d["holds"].__setitem__("backoff", 4_000_000_000))
+        w = Worker(store=store, vault=vault, appliances=FakeAp(), hub=self.hub)
+        w.loop, w.queue = asyncio.get_running_loop(), asyncio.Queue()
+        self.workers.append(w)
+        if start:
+            await w.account.start()
+        return w
+
+    def finish(self, w):
+        f = {"serial": "SA000001N", "gen": 3, "candidate_id": "c1", "started_at": None,
+             "finished_at": w.wall(), "erd_time": "x", "cycle": None, "account": w.account.fence()}
+        self.hub.phone_ok = False
+        w.outbox.finish(f)
+        w.outbox.tick()
+        self.hub.phone_ok = True
+        self.assertEqual(len(w.store.data["outbox"]), 1)
+        # the retry is due by the time the worker comes back
+        w.store.commit(lambda d: [i.__setitem__("next_at", 0) for i in d["outbox"]])
+
+    async def test_same_credentials_deliver_after_a_restart(self):
+        w1 = await self.worker(fg.FakeVault())
+        epoch = w1.account.fence()
+        self.assertTrue(epoch)
+        self.finish(w1)
+        w2 = await self.worker(fg.FakeVault(), start=False)
+        self.assertIsNone(w2.account.fence(), "unknown until the credentials are read")
+        w2.outbox.tick()
+        self.assertEqual(len(w2.store.data["outbox"]), 1, "held, not dropped")
+        await w2.account.start()
+        self.assertEqual(w2.account.fence(), epoch)
+        w2.store.commit(lambda d: [i.__setitem__("next_at", 0) for i in d["outbox"]])   # the hold's re-check is due
+        w2.outbox.tick()
+        self.assertEqual(w2.store.data["outbox"], [])
+        self.assertEqual(len([p for p in self.hub.phones if p[0] == "Laundry done"]), 2)
+
+    async def test_other_credentials_drop_after_a_restart(self):
+        w1 = await self.worker(fg.FakeVault())
+        epoch = w1.account.fence()
+        self.finish(w1)
+        w2 = await self.worker(fg.FakeVault(password="another-pw"))
+        self.assertNotEqual(w2.account.fence(), epoch)
+        w2.outbox.tick()
+        self.assertEqual(w2.store.data["outbox"], [])
+        self.assertEqual(len(self.hub.phones), 1, "only the failed try before the restart")
+
+    async def test_back_to_the_first_credentials_is_a_new_epoch(self):
+        w1 = await self.worker(fg.FakeVault())
+        epoch = w1.account.fence()
+        w2 = await self.worker(fg.FakeVault(password="another-pw"))
+        w3 = await self.worker(fg.FakeVault())
+        self.assertNotIn(w3.account.fence(), (epoch, w2.account.fence()), "an old generation never matches again")

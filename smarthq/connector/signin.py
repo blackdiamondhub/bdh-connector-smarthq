@@ -216,6 +216,13 @@ class Account:
     def state(self):
         return self.acct.get("state") or "starting"
 
+    def fence(self):
+        """The durable account fence for alerts (§4.4): the epoch of the current credentials, persisted
+        and new on every credential change; None until this process has read the credentials."""
+        if not self.started or self.unavailable:
+            return None
+        return self.acct.get("epoch") or None
+
     def _enter(self, state, *, reason="", by_tap=False, last_error="", retry_at=None):
         """Enter a state. A state entered without a tap is a new occurrence and pushes once (§1.3, §4.1.3);
         one an admin's tap caused keeps the current occurrence and sends nothing."""
@@ -282,6 +289,8 @@ class Account:
                 self._reset_for_new_creds(cred_rev)
             elif self.acct.get("cred_rev") != cred_rev:
                 self._set(cred_rev=cred_rev)
+            if not self.acct.get("epoch"):
+                self._set(epoch=_rand.token_hex(8))   # a store from before the fence existed
             if not self.cred_mac:
                 self._enter("starting")
                 return
@@ -351,7 +360,8 @@ class Account:
 
         def mut(d):
             d["account"] = {"cred_mac": self.cred_mac, "cred_rev": cred_rev, "state": "starting",
-                            "occurrence_id": _rand.token_hex(8), "rev": 0, "dead_rev": 0}
+                            "occurrence_id": _rand.token_hex(8), "rev": 0, "dead_rev": 0,
+                            "epoch": _rand.token_hex(8)}
             self._new_episode(d)
             d["holds"].pop("too_many", None)
             d["holds"].pop("backoff", None)
