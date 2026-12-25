@@ -87,6 +87,10 @@ class ClientTests(RefreshBase):
         self.assertNotIsInstance(cm.exception, cl.Revoked)
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), 0)
         self.assertEqual(self.rotations, [])
+        with self.assertRaises(cl.Transient):         # inside GE's Retry-After: no grant (review r3 item 3)
+            await c.async_get_credentials(c._session)
+        self.assertEqual(len(self.grants()), 1)
+        c.next_refresh_at = 0.0                        # the hold is over
         await c.async_get_credentials(c._session)
         self.assertEqual(self.rotations, ["RT-SECRET-2"], "one rotation once GE answers")
         self.assertEqual(len(self.grants()), 2)
@@ -113,9 +117,16 @@ class ClientTests(RefreshBase):
         await c.async_get_credentials(self.session())
         self.fake.refresh = [429, 503]
         c.retry_after = None
-        orig = c._get_retry_delay
-        c._get_retry_delay = lambda: min(orig(), 0.01)
+        c._token_expiration_time = datetime.datetime.now() - datetime.timedelta(seconds=1)
+        orig, waits = c._get_retry_delay, []
+
+        def delay():                                   # waits out the hold instantly, recording its length
+            waits.append(orig())
+            c.next_refresh_at = 0.0
+            return 0.01
+        c._get_retry_delay = delay
         self.assertTrue(await c._async_wait_and_refresh())
+        self.assertGreaterEqual(max(waits), 6, "the reconnect waits for GE's Retry-After")
         self.assertIsNone(c._last_error)
         self.assertEqual(len(self.grants()), 4)
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), 0)
@@ -208,6 +219,37 @@ class KeepAliveTests(RefreshBase):
             self.assertEqual(len(self.grants()), 4)
         finally:
             cl.PROACTIVE_RETRY_S = old
+
+    async def test_a_socket_drop_inside_the_retry_after_hold_does_not_grant_early(self):
+        # Review r3 item 3: the hold lives on the client (and carries to the next one), not in the keepalive.
+        c = self.client()
+        await c.async_get_credentials(self.session())
+        c._token_expiration_time = datetime.datetime.now() + datetime.timedelta(seconds=20)
+        self.fake.refresh = [429]
+        task = asyncio.ensure_future(c._keep_alive(0.01))
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(self.grants()), 2)
+        c.up = False                                   # the socket drops inside the 7 s hold
+        await asyncio.wait_for(task, 2)
+        c.up = True
+        self.assertTrue(await c._async_wait_and_refresh(), "the reconnect reuses the valid session")
+        self.assertEqual(len(self.grants()), 2, "no grant before Retry-After")
+        c._token_expiration_time = datetime.datetime.now() - datetime.timedelta(seconds=1)
+        with self.assertRaises(cl.Transient) as cm:   # expired: wait out the hold, still no grant
+            await c._async_refresh_oauth2_token()
+        self.assertGreater(cm.exception.retry_after, 5)
+        self.assertEqual(len(self.grants()), 2)
+        nxt = self.client()                            # the worker's next client keeps the hold
+        nxt._session = c._session
+        nxt.next_refresh_at, nxt.refresh_step = c.next_refresh_at, c.refresh_step
+        nxt._token_expiration_time = c._token_expiration_time
+        with self.assertRaises(cl.Transient):
+            await nxt._async_refresh_oauth2_token()
+        self.assertEqual(len(self.grants()), 2)
+        c.next_refresh_at = 0.0                        # the hold is over: one grant
+        await c._async_refresh_oauth2_token()
+        self.assertEqual(len(self.grants()), 3)
+        self.assertEqual(c.next_refresh_at, 0.0)
 
     async def test_a_revocation_ends_the_keepalive_with_the_error(self):
         c = self.client()

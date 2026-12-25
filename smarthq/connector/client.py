@@ -186,11 +186,22 @@ class ReadOnlyClient(GeWebsocketClient):
                 return
             if verdict == "blocked":
                 raise Transient("rotated token not saved and the access token expired")
+        # A GE hold (Retry-After, or the proactive backoff) outlives the socket (review r3 item 3): a reconnect
+        # inside it reuses the in-memory session, or waits out the rest of it; it never grants early.
+        wait = self.next_refresh_at - asyncio.get_running_loop().time()
+        if wait > 0:
+            if self.access_valid():
+                return
+            self.retry_after = wait
+            raise Transient("refresh held by GE's Retry-After", retry_after=wait)
         try:
             token = await refresh_grant(self._session, self._refresh_token)
         except Transient as exc:
             self.retry_after = exc.retry_after
+            if exc.retry_after:
+                self.next_refresh_at = asyncio.get_running_loop().time() + exc.retry_after
             raise
+        self.next_refresh_at, self.refresh_step = 0.0, 0
         await self._store_oauth_token(token)
 
     async def _async_get_wss_credentials(self):
@@ -226,7 +237,6 @@ class ReadOnlyClient(GeWebsocketClient):
         followed by another one; the socket runs on the in-memory token until it expires (ruling b)."""
         refresh_buffer = max(self._token_refresh_buffer, float(keepalive))
         loop = asyncio.get_running_loop()
-        self.next_refresh_at, self.refresh_step = 0.0, 0
         while self.available:
             await asyncio.sleep(keepalive)
             if not self.available:

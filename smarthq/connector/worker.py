@@ -167,6 +167,9 @@ class Worker:
                 # the in-memory access token instead of rotating again (lead ruling b).
                 client._access_token = prev._access_token
                 client._token_expiration_time = prev._token_expiration_time
+            if prev is not None and prev.account == client.account:
+                # GE's hold on refreshing outlives the client (review r3 item 3).
+                client.next_refresh_at, client.refresh_step = prev.next_refresh_at, prev.refresh_step
             self.client = client
             revoked, wait = False, 0
             try:
