@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets as _rand
 import time
 
@@ -29,9 +30,11 @@ from yarl import URL
 from bdh_sdk import appliances as ap
 from bdh_sdk import secrets as _vault
 from bdh_sdk import settings as _settings
+from gehomesdk.clients import async_login_flows as _flows
 from gehomesdk.clients.async_login_flows import _handle_response, async_exchange_authorization_code
-from gehomesdk.clients.smart_hq_login import GeSmartHqLogin
-from gehomesdk.exception import GeAuthFailedError, GeGeneralServerError
+from gehomesdk.clients.const import LOGIN_URL, OAUTH2_CLIENT_ID, OAUTH2_REDIRECT_URI
+from gehomesdk.clients.smart_hq_login import GeLoginResult
+from gehomesdk.exception import GeAuthFailedError, GeAuthMfaRequiredError, GeGeneralServerError
 
 from . import guard
 
@@ -92,6 +95,40 @@ def fingerprint(key, token):
     return hmac.new(key.encode(), token.encode(), hashlib.sha256).hexdigest()
 
 
+_EMAIL_RE = (r'^\s*(\w+(?:(?:-\w+)|(?:\.\w+)|(?:\+\w+))*\@'
+             r'[A-Za-z0-9]+(?:(?:\.|-)[A-Za-z0-9]+)*\.[A-Za-z0-9][A-Za-z0-9]+)\s*$')
+
+
+async def password_login(session, permits, email, password, region=REGION):
+    """gehomesdk's ``GeSmartHqLogin.async_login`` (pinned 2026.x), with one change: the authorize request
+    carries our own ``state`` (the permits' one), so the guard can tie the callback to this attempt. The
+    redirect walk and the code exchange are the library's own."""
+    _flows.set_login_cookie(session, region)
+    params = {"client_id": OAUTH2_CLIENT_ID, "response_type": "code", "access_type": "offline",
+              "redirect_uri": OAUTH2_REDIRECT_URI, "state": permits.oauth_state}
+    async with session.get(f"{LOGIN_URL}/oauth2/auth", params=params,
+                           timeout=_flows.LOGIN_REQUEST_TIMEOUT) as resp:
+        if 400 <= resp.status < 500:
+            raise GeAuthFailedError(await resp.text())
+        if resp.status >= 500:
+            raise GeGeneralServerError(await resp.text())
+        page = await resp.text()
+    post = _flows.extract_form_inputs(page, "frmsignin")
+    post["username"] = re.sub(_EMAIL_RE, r"\1", email)
+    post["password"] = password
+    async with session.post(f"{LOGIN_URL}/oauth2/g_authenticate", data=post, allow_redirects=False,
+                            timeout=_flows.LOGIN_REQUEST_TIMEOUT) as resp:
+        if 400 <= resp.status < 500:
+            raise GeAuthFailedError(f"Login failed ({resp.status})")
+        if resp.status >= 500:
+            raise GeGeneralServerError(f"Server error ({resp.status})")
+        try:
+            code = await _handle_response(session, resp)
+        except GeAuthMfaRequiredError:
+            return GeLoginResult(mfa_required=True)
+    return GeLoginResult(token=await async_exchange_authorization_code(session, code))
+
+
 class Attempt:
     """One password sign-in and its cookie jar: live in the code stage, or paused on terms or consent."""
 
@@ -131,6 +168,7 @@ class Account:
         self.challenges = {}                # id -> {step, purpose, stage, cred_rev, cred_gen, attempt, expires}
         self.step = 0                       # bumped by every tap: a tap consumes every challenge of its step
         self.finish_task = None
+        self.finish_id = None
         self.unavailable = False
         self.last_expiry_signin = None      # §1.7.2: one fresh attempt per 10 min after an expired tap
         self.tasks = set()
@@ -421,7 +459,7 @@ class Account:
         att = Attempt(session, glog, permits, self.cred_gen, self.mono())
         keep = False
         try:
-            res = await asyncio.wait_for(GeSmartHqLogin(session).async_login(self.email, self.password, REGION),
+            res = await asyncio.wait_for(password_login(session, permits, self.email, self.password),
                                          30)
             if getattr(res, "mfa_required", False):
                 self._enter("needs_mfa", reason=reason)  # the guard stopped the walk before any chooser GET
@@ -494,6 +532,14 @@ class Account:
                 return True
             log.info("GE's %s page didn't validate", kind)
             self._enter("refused", by_tap=by_tap)
+            return False
+        if exc.reason == "callback":
+            # GE's redirect carried a code or error that isn't our callback with our state (§1.7.2).
+            log.warning("sign-in refused: the OAuth callback didn't match this attempt")
+            if by_tap:
+                self._enter("refused", by_tap=True)
+            else:
+                self._failed_gate("refused")
             return False
         log.info("sign-in walk refused: %s", exc.reason)
         self._enter("refused", by_tap=by_tap)
@@ -698,7 +744,7 @@ class Account:
             remaining = self._remaining(mono_deadline)
             if remaining <= 0:
                 return None, ap.AccountResult("send_failed")
-            res = await asyncio.wait_for(GeSmartHqLogin(session).async_login(self.email, self.password, REGION),
+            res = await asyncio.wait_for(password_login(session, permits, self.email, self.password),
                                          remaining)
             if not getattr(res, "mfa_required", False):
                 token = (res.token or {}).get("refresh_token")
@@ -849,7 +895,11 @@ class Account:
                 status = resp.status
                 if p.after_c == "redirect":
                     location = resp.headers.get("Location", "")
-        except guard.Refused:
+        except guard.Refused as exc:
+            if exc.reason == "callback":
+                await self._drop_attempt()  # the try stays debited; this attempt can't be finished
+                self._set(last_error="")
+                return ap.AccountResult("rejected")
             return ap.AccountResult("stale")
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             self._set(last_error="no_answer")
@@ -864,13 +914,7 @@ class Account:
             self._enter("mfa_locked", by_tap=True)
             return ap.AccountResult("locked")
         if location is not None:
-            target = URL(ACC + "/").join(URL(location))
-            auth_code = target.query.get("code")
-            if auth_code and target.host != guard.ACCOUNTS[1]:
-                self._finish_later(auth_code=auth_code, session_att=att)
-                return ap.AccountResult("finishing")
-            if target.host == guard.ACCOUNTS[1] and target.path.startswith("/oauth2/"):
-                self._finish_later(location=str(target), session_att=att)
+            if self._finish_from(location, att, oauth_paths=None):
                 return ap.AccountResult("finishing")
             await self._drop_attempt()
             self._set(last_error="")
@@ -907,21 +951,38 @@ class Account:
                                         timeout=aiohttp.ClientTimeout(total=max(0.1, self._remaining(mono_deadline)))
                                         ) as resp:
                 status, location = resp.status, resp.headers.get("Location")
-        except guard.Refused:
+        except guard.Refused as exc:
+            if exc.reason == "callback":
+                await self._drop_attempt()
+                return ap.AccountResult("rejected")
             return ap.AccountResult("stale")
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return ap.AccountResult("no_answer")
         if status in (301, 302, 303, 307, 308) and location:
-            target = URL(ACC + "/").join(URL(location))
-            auth_code = target.query.get("code")
-            if auth_code and target.host != guard.ACCOUNTS[1]:
-                self._finish_later(auth_code=auth_code, session_att=att)
-                return ap.AccountResult("accepted")
-            if target.host == guard.ACCOUNTS[1] and target.path == "/oauth2/auth":
-                self._finish_later(location=str(target), session_att=att)
+            # The consent/terms step hands back to /oauth2/auth (a separate transition), or to our callback.
+            if self._finish_from(location, att, oauth_paths=("/oauth2/auth",)):
                 return ap.AccountResult("accepted")
         await self._drop_attempt()
         return ap.AccountResult("rejected")
+
+    def _finish_from(self, location, att, oauth_paths):
+        """C's or the accept POST's redirect: our callback with our state → exchange its code; a hop on GE's
+        accounts host → walk it later; anything else → False (the caller rejects)."""
+        verdict, auth_code = guard.callback(location, att.permits.oauth_state)
+        if verdict == "ok":
+            self._finish_later(auth_code=auth_code, session_att=att)
+            return True
+        if verdict != "none":
+            return False
+        target = URL(ACC + "/").join(URL(location))
+        if guard.authority(target) != guard.ACCOUNTS:
+            return False
+        if oauth_paths is None and not target.path.startswith("/oauth2/"):
+            return False
+        if oauth_paths is not None and target.path not in oauth_paths:
+            return False
+        self._finish_later(location=str(target), session_att=att)
+        return True
 
     # -- finishing after the hook returned (R9-2) ---------------------------------------------------------
     def _finish_later(self, *, token=None, auth_code=None, location=None, session_att=None):
@@ -929,24 +990,42 @@ class Account:
         if session_att is not None:
             self.attempt = None  # the follow-up owns the jar now
         self._set(state="finishing", last_error="")
+        self.finish_id = fid = _rand.token_hex(8)
         self.finish_task = self._spawn(self._finish(token, auth_code, location, session_att, cred_rev,
-                                                    self.cred_gen, self.mono()))
+                                                    self.cred_gen, self.mono(), fid))
 
-    async def _finish(self, token, auth_code, location, att, cred_rev, cred_gen, started):
+    def _finish_current(self, cred_rev, cred_gen, fid):
+        """The finish still belongs to the account, credentials and tap that started it (checked before the
+        exchange, before the save and on every save retry)."""
+        return (cred_gen == self.cred_gen and cred_rev == (self.acct.get("cred_rev") or "")
+                and self.state() == "finishing" and fid is not None and fid == self.finish_id)
+
+    def _abandon_finish(self, cred_gen, fid):
+        """A finish whose credentials were saved again (same account) mid-way: nothing is exchanged or
+        written for it, and the card goes back to Send code instead of staying on finishing."""
+        self.token = None if self.state() == "finishing" else self.token
+        if cred_gen == self.cred_gen and fid == self.finish_id and self.state() == "finishing":
+            self.finish_id = None
+            self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
+                        last_error="finish_failed")
+
+    async def _finish(self, token, auth_code, location, att, cred_rev, cred_gen, started, fid=None):
         await asyncio.sleep(0)  # let the hook's answer go first
         async with self.lock:
             try:
-                if cred_gen != self.cred_gen:
-                    return
+                if not self._finish_current(cred_rev, cred_gen, fid):
+                    return self._abandon_finish(cred_gen, fid)
                 if token is None:
                     token, paused = await self._exchange(att, auth_code, location, started)
                     if paused:
                         return
+                if not self._finish_current(cred_rev, cred_gen, fid):
+                    return self._abandon_finish(cred_gen, fid)
                 if not token:
                     self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
                                 last_error="finish_failed")
                     return
-                await self._save_finished(token, cred_rev, cred_gen)
+                await self._save_finished(token, cred_rev, cred_gen, fid)
             finally:
                 if att is not None and self.attempt is not att:
                     await att.close()
@@ -977,7 +1056,7 @@ class Account:
                 await asyncio.sleep(1)
         return None, False
 
-    async def _save_finished(self, token, cred_rev, cred_gen):
+    async def _save_finished(self, token, cred_rev, cred_gen, fid=None):
         """Pending marker first, then the fenced write; retried with the same rev until save_until."""
         rev = (self.acct.get("rev") or 0) + 1
         key = self._fp_key()
@@ -988,6 +1067,9 @@ class Account:
         self.token = token
         delay = 2
         while True:
+            if fid is not None and not self._finish_current(cred_rev, cred_gen, fid):
+                self.store.commit(lambda d: d.__setitem__("pending", None))
+                return self._abandon_finish(cred_gen, fid)
             if cred_gen != self.cred_gen:
                 return
             res = await self._write_token(token, cred_rev)

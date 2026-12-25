@@ -102,11 +102,26 @@ class FakeGE:
         self.b = "ok"          # ok | slow | no_form | 429
         self.c = "ok"          # ok | locked | slow
         self.terms = False
+        self.callback = "ok"   # ok | foreign | no_state | wrong_state | error (the OAuth callback GE sends)
+        self.state = None      # the state from the last /oauth2/auth
+        self.refresh = []      # queued replies to refresh-token grants: 200 | 429 | 500 | 400 | 401 | "slow"
         self.seen = []
         self.bodies = []
         app = web.Application()
         app.router.add_route("*", "/{tail:.*}", self.handle)
         self.app = app
+
+    def redirect(self):
+        """GE's callback to the app, shaped per ``self.callback``."""
+        if self.callback == "foreign":
+            return "https://evil.example/cb?code=AUTHCODE77&state=" + (self.state or "")
+        if self.callback == "no_state":
+            return REDIRECT
+        if self.callback == "wrong_state":
+            return REDIRECT + "&state=not-the-one"
+        if self.callback == "error":
+            return REDIRECT.split("?")[0] + "?error=access_denied&state=" + (self.state or "")
+        return REDIRECT + "&state=" + (self.state or "")
 
     def posts(self, path=None):
         return [p for m, p in self.seen if m == "POST" and (path is None or p == path)]
@@ -122,7 +137,9 @@ class FakeGE:
         jar_ok = request.cookies.get("JSESSIONID") == "JSESS-1"
         if p == "/oauth2/auth":
             if self.terms and jar_ok and request.query.get("after") == "terms":
-                raise web.HTTPFound(REDIRECT)
+                raise web.HTTPFound(self.redirect())
+            if "state" in request.query:
+                self.state = request.query["state"]
             r = web.Response(text=LOGIN_FORM, content_type="text/html")
             r.set_cookie("JSESSIONID", "JSESS-1", path="/", secure=True)
             return r
@@ -133,7 +150,7 @@ class FakeGE:
                 return web.Response(text='<form id="frmsignin" action="/oauth2/g_authenticate">'
                                          '<input name="_csrf" value="x"><div class="error">bad</div></form>',
                                     content_type="text/html")
-            raise web.HTTPFound(guard.CHOOSER_PATH if self.mfa else REDIRECT)
+            raise web.HTTPFound(guard.CHOOSER_PATH if self.mfa else self.redirect())
         if p == "/oauth2/token":
             return web.json_response({"access_token": "AT-SECRET-1", "refresh_token": "RT-SECRET-1",
                                       "expires_in": 3600, "token_type": "Bearer"})
@@ -165,7 +182,7 @@ class FakeGE:
                 return web.Response(text=f"<p>Your account is locked. Code {code} rejected.</p>",
                                     content_type="text/html")
             if code == GOOD:
-                raise web.HTTPFound(REDIRECT)
+                raise web.HTTPFound(self.redirect())
             return web.Response(text=CODE_PAGE.format(echo=code, csrf="CSRF4", mfa=body.get("mfaType", ""),
                                                       msg=f"Invalid code {code}"), content_type="text/html")
         return web.Response(status=404)

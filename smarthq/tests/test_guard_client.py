@@ -73,6 +73,31 @@ class PermitTests(unittest.TestCase):
         self.assertEqual(guard.VERIFY_PATH, "/account/active/security/verify/totpcode/process")
 
 
+class CallbackTests(unittest.TestCase):
+    CB = guard.REDIRECT_SCHEME + "://oauth/redirect"
+
+    def test_ours_with_our_state(self):
+        self.assertEqual(guard.callback(self.CB + "?code=c1&state=s1", "s1"), ("ok", "c1"))
+        self.assertEqual(guard.callback(self.CB + "?state=s1&code=c1", "s1"), ("ok", "c1"))
+
+    def test_rejected(self):
+        for loc in (self.CB + "?code=c1", self.CB + "?code=c1&state=s2", self.CB + "?code=&state=s1",
+                    self.CB + "?code=c1&state=s1&state=s1", self.CB + "?code=c1&code=c2&state=s1",
+                    self.CB + "?code=c1&state=s1&x=1", self.CB + "?code=c1&state=s1#f",
+                    guard.REDIRECT_SCHEME + "://evil/redirect?code=c1&state=s1",
+                    guard.REDIRECT_SCHEME + "://oauth/other?code=c1&state=s1",
+                    self.CB + "?error=access_denied&state=s1",
+                    "https://evil.example/cb?code=c1&state=s1", "/oauth2/auth?code=c1",
+                    "/oauth2/auth?error=x"):
+            self.assertEqual(guard.callback(loc, "s1"), ("bad", None), loc)
+        self.assertEqual(guard.callback(self.CB + "?code=c1&state=", ""), ("bad", None))
+
+    def test_ordinary_hops(self):
+        for loc in ("/oauth2/auth?client_id=x&response_type=code", guard.CHOOSER_PATH, "",
+                    ACC + "/oauth2/auth"):
+            self.assertEqual(guard.callback(loc, "s1"), ("none", None), loc)
+
+
 class FrameTests(unittest.TestCase):
     MAC = "D828C9000001"
 

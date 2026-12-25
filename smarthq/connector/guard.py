@@ -5,7 +5,9 @@ per hop), is checked here before a connection is made. The library path can neve
 terms acceptance or an app consent: those leave only with a single-use permit that an admin's tap
 minted, bound to the exact target and the exact form body.
 """
+import hmac
 import re
+import secrets
 import ssl
 import time
 from urllib.parse import parse_qsl
@@ -42,6 +44,36 @@ SEND_B_QUERY = (("emailType", "MFA_VERIFICATION"),)
 VERIFY_PATH = pages.VERIFY_PATH
 TERMS_PATH = "/oauth2/terms/accept"
 CONSENT_PATH = "/oauth2/code"
+
+# The app's OAuth callback (gehomesdk.clients.const.OAUTH2_REDIRECT_URI): brillion.<id>://oauth/redirect.
+REDIRECT_SCHEME = "brillion.4e617a766474657344444e562b5935566e51324a"
+REDIRECT_HOST, REDIRECT_PATH = "oauth", "/redirect"
+
+
+def callback(location, want_state):
+    """Classify a redirect Location (plan §1.7.2): ("ok", code) for our own callback carrying the state we
+    sent; ("none", None) for an ordinary hop that carries no authorization result; ("bad", None) for
+    anything else that carries a code or an error, or doesn't parse. Never let the library take a code
+    from a foreign callback or a reply to a request we didn't make."""
+    try:
+        target = URL("https://" + ACCOUNTS[1] + "/").join(URL(location or ""))
+        pairs = parse_qsl(target.query_string, keep_blank_values=True)
+    except (ValueError, TypeError):
+        return "bad", None
+    keys = [k for k, _ in pairs]
+    if target.scheme == REDIRECT_SCHEME:
+        if (target.host != REDIRECT_HOST or target.path != REDIRECT_PATH or target.fragment
+                or sorted(keys) != ["code", "state"]):
+            return "bad", None
+        q = dict(pairs)
+        if not q["code"] or not q["state"] or not want_state:
+            return "bad", None
+        if not hmac.compare_digest(q["state"].encode(), want_state.encode()):
+            return "bad", None
+        return "ok", q["code"]
+    if "code" in keys or "error" in keys:
+        return "bad", None
+    return "none", None
 
 
 class Refused(Exception):
@@ -119,6 +151,7 @@ class Permits:
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
+        self.oauth_state = secrets.token_urlsafe(24)  # sent on /oauth2/auth; the callback must echo it
         self.locked = None
         self.chooser = "off"        # off | armed | bound | used | void
         self.chooser_csrf = None
@@ -298,6 +331,16 @@ def make_middleware(log, permits=None, rules=ALLOWED):
         else:
             log.append(("sent", req.method, req.url.host, req.url.path, "permit:" + tag))
         resp = await handler(req)
+        if (permits is not None and resp.status in (301, 302, 303, 307, 308)
+                and authority(req.url) == ACCOUNTS):
+            verdict, _ = callback(resp.headers.get("Location", ""), permits.oauth_state)
+            if verdict == "bad":
+                # A code (or error) we can't tie to our own callback and state: nobody may take it, neither
+                # the library's redirect walk nor the connector's C/accept handling.
+                resp.release()
+                permits.lock("callback")
+                log.append(("refused", req.method, req.url.host, req.url.path, "callback"))
+                raise Refused("callback", req.method, req.url.host, req.url.path)
         if permits is not None:
             await permits.observe(req, resp, tag)
         return resp

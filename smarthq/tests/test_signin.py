@@ -303,6 +303,69 @@ class SendTests(Base):
         self.assertEqual(self.ge_requests(), n)
 
 
+class CallbackTests(Base):
+    """Item 1: the OAuth callback must be our own redirect URI with the state we sent (§1.7.2)."""
+
+    def token_posts(self):
+        return len(self.fake.posts("/oauth2/token"))
+
+    async def test_walk_refuses_a_foreign_or_unmatched_callback(self):
+        for mode in ("foreign", "no_state", "wrong_state", "error"):
+            with self.subTest(mode=mode):
+                self.fake.mfa, self.fake.callback = False, mode
+                self.store = Store(os.path.join(self.tmp, mode + ".json"))
+                a = self.account()
+                await a.start()
+                self.assertEqual(self.token_posts(), 0, "no exchange for a callback we can't tie to us")
+                self.assertEqual(a.state(), "refused")
+                self.assertEqual(self.tokens, [])
+                self.assertTrue(self.store.data["holds"].get("backoff"), "the automatic path backs off")
+
+    async def test_walk_accepts_our_callback(self):
+        self.fake.mfa = False
+        a = self.account()
+        await a.start()
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(self.token_posts(), 1)
+        self.assertTrue(self.fake.state, "the authorize request carries a state")
+
+    async def test_code_post_refuses_a_rejected_callback(self):
+        for mode in ("foreign", "no_state", "wrong_state"):
+            with self.subTest(mode=mode):
+                self.store = Store(os.path.join(self.tmp, mode + ".json"))
+                self.fake.callback = "ok"
+                a = await self.mfa_ready()
+                self.assertEqual((await self.tap(a, "mfa_send")).outcome, "sent")
+                self.fake.callback = mode
+                res = await self.tap(a, "mfa_verify", code=fg.GOOD)
+                self.assertEqual(res.outcome, "rejected")
+                await self.finished(a)
+                self.assertEqual(self.token_posts(), 0)
+                self.assertIsNone(a.attempt, "the attempt is dropped; nothing can finish it")
+                self.assertEqual(a._episode()["codes"], 1, "the try stays debited")
+                self.assertNotEqual(a.state(), "finishing")
+
+    async def test_credentials_saved_again_before_the_exchange(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        res = await self.tap(a, "mfa_verify", code=fg.GOOD)
+        self.assertEqual(res.outcome, "finishing")
+        a._set(cred_rev="c2")  # a save of the same values lands before the finish task runs
+        await self.finished(a)
+        self.assertEqual(self.token_posts(), 0, "no exchange for a finish whose credentials moved")
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
+        self.assertEqual(self.tokens, [])
+
+    async def test_a_newer_finish_supersedes_an_older_one(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        res = await self.tap(a, "mfa_verify", code=fg.GOOD)
+        self.assertEqual(res.outcome, "finishing")
+        a.finish_id = "someone-else"
+        await self.finished(a)
+        self.assertEqual(self.token_posts(), 0)
+
+
 class FinishTests(Base):
     async def test_credentials_change_before_the_save(self):
         a = await self.mfa_ready()
