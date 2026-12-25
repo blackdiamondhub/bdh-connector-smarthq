@@ -219,11 +219,34 @@ class FakeVault:
         self.data, self.revs = {}, {}
         self.writes = []
         self.fail_writes = 0
+        self.fail_reads = 0
+        self.between_reads = None
 
     def creds(self):
+        """The hub's two reads (password record, email setting) through the connector's consistency rule;
+        ``between_reads`` runs after each email read, so a test can land a Settings save there."""
         if not self.fenced:
             raise _vault.Unsupported("old hub")
-        return self.email, self.password, self.cred_rev
+        if self.fail_reads:
+            self.fail_reads -= 1
+            raise OSError("hub busy")
+        from smarthq.connector.signin import consistent_creds
+
+        def email():
+            e = self.email
+            if self.between_reads is not None:
+                self.between_reads(self)
+            return e
+        return consistent_creds(lambda: Record(self.password, None, self.cred_rev), email)
+
+    def save(self, email=None, password=None):
+        """A Settings save: new values and a new cred_rev."""
+        self.saves = getattr(self, "saves", 0) + 1
+        if email is not None:
+            self.email = email
+        if password is not None:
+            self.password = password
+        self.cred_rev = f"c{self.saves + 1}"
 
     def record(self, name):
         if not self.fenced:

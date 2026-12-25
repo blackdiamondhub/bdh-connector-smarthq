@@ -552,3 +552,85 @@ class FinishTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CredsTests(Base):
+    """Review item 5: one Settings save's email and password, and a retry without an edit or restart."""
+
+    def signins(self):
+        return [b for p, b in self.fake.bodies if p.startswith("/oauth2/g_authenticate")]
+
+    async def test_a_save_between_the_reads_never_pairs_two_saves(self):
+        hits = []
+
+        def save_once(v):
+            if not hits:
+                hits.append(1)
+                v.save(email="second.save@example.com", password="second-save-pw")
+        self.vault.between_reads = save_once
+        self.fake.mfa = False
+        a = self.account()
+        await a.start()
+        self.assertEqual(a.state(), "ok")
+        (body,) = self.signins()
+        self.assertEqual(body.get("username"), "second.save@example.com")
+        self.assertEqual(body.get("password"), "second-save-pw", "the password from the same save as the email")
+        self.assertEqual(a.acct.get("cred_rev"), "c2")
+
+    async def test_credentials_that_keep_moving_wait_for_the_next_poll(self):
+        self.vault.between_reads = lambda v: v.save(password="moving-" + str(getattr(v, "saves", 0)))
+        a = self.account()
+        await a.start()
+        self.assertFalse(a.started)
+        self.assertEqual(self.ge_requests(), 0, "no request with a mismatched pair")
+        self.vault.between_reads = None
+        self.fake.mfa = False
+        await a.poll()
+        self.assertTrue(a.started)
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(len(self.signins()), 1)
+
+    async def test_a_failed_first_read_is_retried_by_poll(self):
+        self.vault.fail_reads = 1
+        self.fake.mfa = False
+        a = self.account()
+        await a.start()
+        self.assertEqual(self.ge_requests(), 0)
+        await a.poll()
+        self.assertEqual(a.state(), "ok")
+
+    async def test_a_busy_first_sign_in_recovers_without_an_edit_or_restart(self):
+        self.fake.auth = "429"
+        a = self.account()
+        await a.start()
+        self.assertEqual(len(self.signins()), 1)
+        self.assertTrue(a._hold("busy"))
+        await a.poll()
+        self.assertEqual(len(self.signins()), 1, "not before the hold and the password gap pass")
+        self.fake.auth, self.fake.mfa = "ok", False
+        self.store.commit(lambda d: d["holds"].pop("busy", None))
+        await a.poll()
+        self.assertEqual(len(self.signins()), 1, "the 10-minute password gap still applies")
+        self.forget_passwords()
+        await a.poll()
+        self.assertEqual(len(self.signins()), 2)
+        self.assertEqual(a.state(), "ok")
+        await a.poll()
+        self.assertEqual(len(self.signins()), 2, "no retry once signed in")
+
+    async def test_a_transient_failure_backs_off_then_retries_once(self):
+        self.fake.callback = "error"      # GE redirects with an error: refused, backed off (§1.7.2)
+        self.fake.mfa = False
+        a = self.account()
+        await a.start()
+        self.assertEqual(a.state(), "refused")
+        backoff = a._hold("backoff")
+        self.assertTrue(backoff)
+        self.forget_passwords()
+        await a.poll()
+        self.assertEqual(len(self.signins()), 1, "the backoff holds")
+        self.fake.callback = "ok"
+        self.store.commit(lambda d: d["holds"].pop("backoff", None))
+        await a.poll()
+        self.assertEqual(len(self.signins()), 2)
+        self.assertEqual(a.state(), "ok")

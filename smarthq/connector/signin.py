@@ -68,14 +68,31 @@ class Unavailable(Exception):
     """The hub can't fence token writes (an older hub): the connector stops before any GE request."""
 
 
+class CredsChanging(Exception):
+    """The Settings save moved under three consecutive reads; try again at the next poll."""
+
+
+def consistent_creds(read_password, read_email, tries=3):
+    """(email, password, cred_rev) from one Settings save. The email and the password record are separate
+    reads, so a save between them could pair one save's email with another's password: read the password
+    record, the email, then the record again, and accept only when ``cred_rev`` didn't move (§1.4)."""
+    for _ in range(tries):
+        rec = read_password()
+        email = read_email()
+        again = read_password()
+        if (rec.cred_rev or "") == (again.cred_rev or "") and (rec.value or "") == (again.value or ""):
+            return (email or "").strip(), again.value or "", again.cred_rev or ""
+    raise CredsChanging("credentials changed during the read")
+
+
 class Vault:
     """The hub side: the account's credentials and the session record. Blocking (broker RPCs)."""
 
     def creds(self):
-        rec = _vault.get_record("password", app=APP)
-        with _settings.strict(time.monotonic() + 10):
-            email = _settings.app_setting(APP, "email", "")
-        return (email or "").strip(), rec.value or "", rec.cred_rev or ""
+        def email():
+            with _settings.strict(time.monotonic() + 10):
+                return _settings.app_setting(APP, "email", "")
+        return consistent_creds(lambda: _vault.get_record("password", app=APP), email)
 
     def record(self, name):
         return _vault.get_record(name, app=APP)
@@ -173,6 +190,8 @@ class Account:
         self.unavailable = False
         self.last_expiry_signin = None      # §1.7.2: one fresh attempt per 10 min after an expired tap
         self.tasks = set()
+        self.started = False                # the first credential read succeeded
+        self.retry_auto = False             # the last automatic sign-in failed transiently: retry when due
         self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
         self.saved = asyncio.Event()        # set when nothing is unsaved: the refresh gate
         self.saved.set()
@@ -249,8 +268,14 @@ class Account:
                 email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
             except _vault.Unsupported:
                 self.unavailable = True
+                self.started = True
                 log.warning("hub can't fence token writes; stopped")
                 return
+            except Exception as exc:
+                # The hub was busy or a save was in flight: poll() starts again in 60 s.
+                log.info("credential read failed at start: %s", type(exc).__name__)
+                return
+            self.started = True
             self.email, self.password = email, password
             self.cred_mac = self._mac(email, password) if email and password else ""
             if self.acct.get("cred_mac") != self.cred_mac:
@@ -266,8 +291,12 @@ class Account:
             await self._resume_or_gate(reason=self.acct.get("mfa_reason") or "first")
 
     async def poll(self):
-        """The 60 s uncached credential read (§1.4): a new ``cred_rev`` is a save."""
+        """The 60 s uncached credential read (§1.4): a new ``cred_rev`` is a save. Also the retry point for
+        a start that couldn't read the credentials and for a gated sign-in that failed transiently."""
         if self.unavailable:
+            return
+        if not self.started:
+            await self.start()
             return
         try:
             email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
@@ -276,10 +305,28 @@ class Account:
         except Exception as exc:
             log.info("credential read failed: %s", type(exc).__name__)
             return
-        if cred_rev == self.acct.get("cred_rev"):
-            return
         async with self.lock:
-            await self._saved(email, password, cred_rev)
+            if cred_rev != self.acct.get("cred_rev"):
+                await self._saved(email, password, cred_rev)
+            else:
+                await self._retry_due()
+
+    async def _retry_due(self):
+        """Retry a sign-in whose last automatic try failed transiently (a backoff or GE-busy hold), once the
+        hold has passed and the password budgets allow; unchanged credentials, no restart needed (§1.4)."""
+        if not self.retry_auto or self.token is not None or self.attempt is not None or not self.cred_mac:
+            return
+        if self.state() not in ("starting", "refused"):
+            self.retry_auto = False
+            return
+        if self.finish_task is not None and not self.finish_task.done():
+            return
+        if self._hold("busy") or self._hold("backoff"):
+            return
+        if self._password_refusal(self.wall()) is not None:
+            return
+        self.retry_auto = False
+        await self._auto_signin(reason=self.acct.get("mfa_reason") or "first")
 
     async def _saved(self, email, password, cred_rev):
         mac = self._mac(email, password) if email and password else ""
@@ -300,6 +347,7 @@ class Account:
 
     def _reset_for_new_creds(self, cred_rev):
         self.cred_gen += 1
+        self.retry_auto = False
 
         def mut(d):
             d["account"] = {"cred_mac": self.cred_mac, "cred_rev": cred_rev, "state": "starting",
@@ -523,6 +571,7 @@ class Account:
     def _failed_gate(self, state):
         step = min(self.store.data["backoff_step"], len(BACKOFF_S) - 1)
         until = self.wall() + BACKOFF_S[step]
+        self.retry_auto = True
 
         def mut(d):
             d["holds"]["backoff"] = until
@@ -536,6 +585,8 @@ class Account:
     def _auth_failed(self, exc, permits, by_tap):
         if permits.last_status == 429:
             self._busy(permits.retry_after)
+            if not by_tap:
+                self.retry_auto = True
             return "busy"
         if str(exc).startswith("Authentication failed:"):
             self._enter("bad_credentials", by_tap=by_tap)
