@@ -272,7 +272,7 @@ class SendTests(Base):
         self.assertEqual((await self.tap(a, "mfa_send")).outcome, "busy")
         self.assertEqual(self.ge_requests(), n)
 
-    async def test_lost_answer_after_b_counts_and_opens_the_code_stage(self):
+    async def test_lost_answer_after_b_keeps_the_debit_and_no_code_form(self):
         a = await self.mfa_ready()
         self.fake.b = "slow"
         res = await self.tap(a, "mfa_send", within=2.5)
@@ -280,6 +280,58 @@ class SendTests(Base):
         self.assertEqual(a._episode()["sends"], 1, "the debit stands")
         self.assertEqual(len(self.store.data["limits"]["sends"]), 1)
         self.assertEqual(a.acct.get("last_error"), "no_answer")
+        self.assertIsNone(a.attempt, "no code form is kept")
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.mfa_stage, st.last_error), ("needs_mfa", "send", "no_answer"))
+        self.assertGreater(st.resend_at, time.time() + 50, "Send a new code waits for the cooldown")
+        # Verify is unavailable: stale, nothing sent, no try counted.
+        n = self.ge_requests()
+        self.assertEqual((await self.tap(a, "mfa_verify", code=fg.GOOD)).outcome, "stale")
+        self.assertEqual(self.ge_requests(), n)
+        self.assertEqual(self.fake.posts(guard.VERIFY_PATH), [])
+        self.assertEqual(a._episode()["codes"], 0)
+        # A send before the cooldown is too soon, with nothing sent.
+        self.assertEqual((await self.tap(a, "mfa_send")).outcome, "too_soon")
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_a_later_send_recovers_without_replaying_the_lost_b(self):
+        a = await self.mfa_ready()
+        self.fake.b = "slow"
+        self.assertEqual((await self.tap(a, "mfa_send", within=2.5)).outcome, "no_answer")
+        pw = len(self.fake.posts("/oauth2/g_authenticate"))
+        b_path = guard.SEND_B_PATH + "?emailType=MFA_VERIFICATION"
+        self.assertEqual(len(self.fake.posts(b_path)), 1)
+        # The cooldown and the password gap have passed.
+        self.store.commit(lambda d: d["account"]["episode"].__setitem__("resend_at", 0))
+        self.forget_passwords()
+        self.fake.b = "ok"
+        n = self.ge_requests()
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "sent")
+        new = [p for _, p in self.fake.seen[n:]]
+        self.assertEqual([p.split("?")[0] for p in new if p.split("?")[0] != "/oauth2/auth"],
+                         ["/oauth2/g_authenticate", guard.CHOOSER_PATH, guard.SEND_A_PATH, guard.SEND_B_PATH],
+                         "a new attempt: password, chooser, A, then one new B")
+        self.assertEqual(len(self.fake.posts("/oauth2/g_authenticate")), pw + 1)
+        self.assertEqual(len(self.fake.posts(b_path)), 2)
+        self.assertEqual(a._episode()["sends"], 2)
+        self.assertEqual(a.account_state("c1").mfa_stage, "code")
+        self.assertEqual((await self.tap(a, "mfa_verify", code=fg.GOOD)).outcome, "finishing")
+        await self.finished(a)
+        self.assertEqual(a.state(), "ok")
+
+    async def test_no_answer_countdown_covers_the_password_gap(self):
+        a = await self.mfa_ready()
+        self.fake.b = "slow"
+        await self.tap(a, "mfa_send", within=2.5)
+        st = a.account_state("c1")
+        self.assertGreater(st.resend_at, time.time() + 500, "the next send needs a password sign-in")
+        self.store.commit(lambda d: d["account"]["episode"].__setitem__("resend_at", 0))
+        n = self.ge_requests()
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "too_soon")
+        self.assertAlmostEqual(res.retry_at, st.resend_at, delta=2)
+        self.assertEqual(self.ge_requests(), n)
 
     async def test_a_failure_sends_no_b_and_debits_nothing(self):
         a = await self.mfa_ready()

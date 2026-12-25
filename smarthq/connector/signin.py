@@ -631,8 +631,15 @@ class Account:
                       challenge=self._challenge(cred_rev, "mfa", stage), purpose="mfa")
             if hold:
                 kw["hold_until"] = hold
-            if stage == "code" and ep.get("resend_at", 0) > now:
-                kw["resend_at"] = ep["resend_at"]
+            resend = ep.get("resend_at", 0)
+            if stage == "send" and last_error == "no_answer":
+                # "No code to enter yet": the next send needs a password sign-in, so its countdown is the
+                # later of the B cooldown and the password gap; it never shows a tap that is too soon.
+                pw = self._password_refusal(now)
+                if pw is not None and pw[0] == "too_soon":
+                    resend = max(resend, pw[1])
+            if resend > now:
+                kw["resend_at"] = resend
             if last_error == "wrong_code":
                 kw["tries_left"] = max(0, EPISODE_CODES - ep.get("codes", 0))
             return ap.AccountState("needs_mfa", **kw)
@@ -712,7 +719,8 @@ class Account:
         if refusal:
             return refusal
         ep = self._episode()
-        if att is not None and ep.get("resend_at", 0) > now:
+        if ep.get("resend_at", 0) > now:
+            # The cooldown after a B holds with or without a live attempt (a lost B dropped it, §1.8.1 step 7).
             return ap.AccountResult("too_soon", retry_at=ep["resend_at"])
         if ep.get("sends", 0) >= EPISODE_SENDS:
             until = self._set_hold("too_many", HOLD_TOO_MANY_S)
@@ -826,7 +834,10 @@ class Account:
         except guard.Refused:
             return await self._send_failed(att)
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-            # Step 7: B left; a code may be on its way. The debit stands and the code stage opens.
+            # Step 7 (v16.4): B left but its reply, the only source of the code form, never came. The debit
+            # and the cooldown stand; no code form is kept, so the card shows "No code to enter yet" and a
+            # Sign in is stale. A later Send code starts a new attempt; this B is never replayed.
+            await self._drop_attempt()
             self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
                         last_error="no_answer")
             return ap.AccountResult("no_answer")
