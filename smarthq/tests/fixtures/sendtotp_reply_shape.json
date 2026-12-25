@@ -1,0 +1,93 @@
+{
+  "source": "M0a' (b) retry, mi, reply to Permit A POST /account/active/security/verify/sendtotp sent 2026-12-15 16:03:43 PT, redacted",
+  "status": 200,
+  "location": null,
+  "set_cookie_names": [
+    "abgea_region"
+  ],
+  "shape": {
+    "title": "Verify Send TOTP - Web",
+    "forms": [
+      {
+        "id": "verifyTotp",
+        "method": "post",
+        "action": {
+          "path": "/account/active/security/verify/sendtotp",
+          "query": [],
+          "absolute_host": null,
+          "raw": "absent"
+        },
+        "inputs": [
+          {
+            "name": "mfaType",
+            "type": "hidden",
+            "value": "word:email"
+          },
+          {
+            "name": "_csrf",
+            "type": "hidden",
+            "value": "[csrf]"
+          }
+        ],
+        "buttons": [
+          {
+            "name": null,
+            "type": "button",
+            "value": null,
+            "attrs": [
+              "class",
+              "onclick",
+              "type"
+            ],
+            "text": "SEND EMAIL"
+          }
+        ],
+        "text": [
+          "Click the button below to receive a code via email.",
+          "SEND EMAIL"
+        ]
+      },
+      {
+        "id": "frmlogout",
+        "method": "post",
+        "action": {
+          "path": "/account/active/security/verify/sendtotp",
+          "query": [],
+          "absolute_host": null,
+          "raw": "absent"
+        },
+        "inputs": [
+          {
+            "name": "signature",
+            "type": "hidden",
+            "value": "opaque(len=2796,other)"
+          },
+          {
+            "name": "_csrf",
+            "type": "hidden",
+            "value": "[csrf]"
+          }
+        ],
+        "buttons": [],
+        "text": []
+      }
+    ],
+    "autosubmit": {
+      "script_count": 5,
+      "script_srcs": [
+        "/resources/scripts/common.js",
+        "/resources/scripts/jquery-3.5.1.min.js",
+        "/resources/scripts/js/bootstrap-show-password.min.js",
+        "/resources/scripts/js/bootstrap.min.js"
+      ],
+      "inline_count": 1,
+      "inline_submit_or_fetch": true,
+      "meta_refresh": false,
+      "body_onload": false,
+      "autofocus_submit": false
+    },
+    "remember_device_fields": [],
+    "csrf_present": true,
+    "markers": []
+  }
+}
