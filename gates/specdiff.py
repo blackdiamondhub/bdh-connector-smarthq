@@ -88,6 +88,11 @@ print(f"-- docker inspect vs real template: extra env {extra_env}, missing env {
       f"extra mounts {[(d, *mounts[d]) for d in extra_mounts]}")
 ok &= extra_env == ["SSL_CERT_FILE"] and not missing_env and extra_mounts == ["/gate-ca"]
 ok &= mounts.get("/gate-ca") == ("volume", T.GATE_TEST_CA_VOLUME, True)
+labels = attrs["Config"].get("Labels") or {}
+image_labels = docker.from_env().images.get(attrs["Image"]).attrs["Config"].get("Labels") or {}
+extra_labels = sorted(set(labels) - set(real.get("labels") or {}) - {T.SPEC_LABEL} - set(image_labels))
+print(f"-- labels: extra vs the real template {extra_labels} (run {labels.get(T.GATE_RUN_LABEL)})")
+ok &= extra_labels == [T.GATE_RUN_LABEL] and labels.get(T.GATE_RUN_LABEL) == os.environ.get("BDH_GATE_RUN_ID")
 hc = attrs["HostConfig"]
 print(f"-- hardening as run: user={attrs['Config']['User']} read_only={hc.get('ReadonlyRootfs')} "
       f"mem={hc.get('Memory') // 2**20}MB memswap={hc.get('MemorySwap') // 2**20}MB pids={hc.get('PidsLimit')} "

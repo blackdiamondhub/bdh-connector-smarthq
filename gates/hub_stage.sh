@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# §5.3 hub mode on the exact candidate, after run_gates.sh's main stage (same stack, same fake GE, D running).
+# Sourced by run_gates.sh; uses its $here $run $CTL $APPC $RUN_ID and helpers ts/ctl.
+#   A  G-admit through the stack: an undeclared sensor through the real broker; an unbound machine's event
+#   B  freshness matrix (§3.3): asleep, list offline, running+silent, removed
+#   C  vendor outage (§3.3): socket down, nothing re-reported from memory, STALE
+#   D  crash/handoff (§4.4): crash before commit, crash after commit with the broker down, disconnect,
+#      disconnect -> connect (new binding_gen)
+#   E  Accept lifetime (§1.7.4): needs_terms, save-first and tap-first races, push per state entry
+#   F  MFA lifetime (§1.8.6): stalled Send, not_lan refusals, save-first and tap-first Send, stalled Verify,
+#      wrong code, good code, tap audit, the wrong-code sweep
+# Every step's raw result is a "<label> <json>" line in $run/hub/steps.txt; hubeval.py turns them into gates.
+H=$run/hub
+mkdir -p "$H"
+steps=$H/steps.txt
+DATA_VOL=bdh-app-smarthq-data
+M01=D828C9000001 LEFT=D828C9000002
+F1=D828C90000F1 F2=D828C90000F2 F3=D828C90000F3 F4=D828C90000F4
+
+hm() {  # <label> <phase> [json arg]
+    local o a=${3:-}
+    [ -n "$a" ] || a='{}'
+    o=$( { echo "PHASE=\"$2\""; echo "import json as _j; ARG=_j.loads(r'''$a''')"; cat "$here/hubmode.py"; } \
+        | docker exec -i bdh-e2e-hub /app/.venv/bin/python manage.py shell 2>&1 | grep '^GATE ' | head -1 | cut -d' ' -f3-)
+    echo "$1 ${o:-null}" >> "$steps"
+    echo "   $1 ${o:-null}" | cut -c1-400
+    LAST=${o:-null}
+}
+step() { echo "$1 $2" >> "$steps"; echo "   $1 $2" | cut -c1-400; }  # <label> <json>
+jget() { python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(eval('d'+sys.argv[2]))" "$1" "$2" 2>/dev/null; }
+now() { python3 -c "import time; print(round(time.time(), 3))"; }
+fake() { curl -fsS "$CTL/stats"; }
+fake_events_since() {  # <epoch> -> json list of the fake's notes since then
+    fake | python3 -c "import json,sys; t=float(sys.argv[1]); print(json.dumps([e for e in json.load(sys.stdin)['events'] if e['at']>=t]))" "$1"
+}
+setv() { ctl "/set?mac=$1&erd=$2&value=$3" >/dev/null; }
+ntfy_since() {  # <epoch> -> json list of the phone pushes the hub handed to ntfy (the fake's sink) since then
+    fake | python3 -c "import json,sys; t=float(sys.argv[1]); print(json.dumps([n for n in json.load(sys.stdin)['ntfy'] if n['at']>=t]))" "$1"
+}
+card_until() {  # <label> <secs> <python predicate on d> : read the card every 10 s until it holds
+    local end=$(( $(date +%s) + $2 )) ok=0
+    while [ "$(date +%s)" -lt "$end" ]; do
+        hm "$1" card '{"slot": "w"}' >/dev/null
+        if python3 -c "import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if ($3) else 1)" "$LAST" 2>/dev/null; then ok=1; break; fi
+        sleep 10
+    done
+    step "$1.done" "{\"ok\": $( [ $ok = 1 ] && echo true || echo false ), \"last\": $LAST}"
+}
+app_up() {  # start the app container if it isn't running, then wait for its account card
+    [ "$(docker inspect -f '{{.State.Running}}' "$APPC")" = true ] || docker start "$APPC" >/dev/null
+    card_until "$1" 120 "d['status'] == 200 and d['state'] not in (None, 'starting')"
+}
+wipe_store() {  # <label>: stop the app, remove its store (smarthq.json: limits, runs, outbox), start it.
+    docker stop -t 10 "$APPC" >/dev/null
+    local before; before=$(docker inspect -f '{{.State.Running}}' "$APPC")
+    docker run --rm --label "org.blackdiamondhub.gate-run=$RUN_ID" -v "$DATA_VOL:/d" alpine \
+        sh -c 'rm -f /d/smarthq.json /d/.smarthq* /d/smarthq.json.*; ls -A /d | wc -l' > "$H/wipe-$1.txt"
+    local wiped; wiped=$(date -u +%Y-%m-%dT%H:%M:%S)
+    docker start "$APPC" >/dev/null
+    step "$1.wipe" "{\"running_during_wipe\": $before, \"files_left\": $(cat "$H/wipe-$1.txt"), \"wiped\": \"$wiped\", \"started\": \"$(docker inspect -f '{{.State.StartedAt}}' "$APPC" | cut -c1-19)\"}"
+    app_up "$1.up"
+}
+age_passwords() {  # <label>: with the app stopped, move the store's password debits back a day (stands in for
+    # the next day: the plan allows 3 password sign-ins per hub per rolling 24 h). Everything else is kept.
+    docker run --rm --label "org.blackdiamondhub.gate-run=$RUN_ID" -v "$DATA_VOL:/d" "$TOOLS_IMAGE" python -c '
+import json
+p = "/d/smarthq.json"
+d = json.load(open(p))
+pw = d["limits"]["passwords"]
+d["limits"]["passwords"] = [t - 86400 - 60 for t in pw]
+with open(p, "w") as f:
+    json.dump(d, f)
+print(json.dumps({"aged": len(pw)}))' > "$H/age-$1.txt"
+    step "$1.aged" "{\"running\": $(docker inspect -f '{{.State.Running}}' "$APPC"), \"result\": $(cat "$H/age-$1.txt")}"
+}
+password_posts() { fake | python3 -c "import json,sys; print(json.load(sys.stdin)['stats'].get('password_posts', 0))"; }
+wait_password_post() {  # <label> <secs> <count before>
+    local end=$(( $(date +%s) + $2 ))
+    while [ "$(date +%s)" -lt "$end" ] && [ "$(password_posts)" -le "$3" ]; do sleep 10; done
+    step "$1" "{\"password_posts\": $(password_posts), \"before\": $3}"
+}
+run_finish() {  # <mac>: running for 70 s on the current connection, then the finish (sub-cycle 00, state 04)
+    setv "$1" 0x2001 05; setv "$1" 0x2000 02; sleep 70
+}
+finish() { setv "$1" 0x2001 00; setv "$1" 0x2000 04; }
+idle() { setv "$1" 0x2000 00; }
+ops() { hm "$1" ops "{\"since\": $2${3:+, \"until\": $3}}"; }
+
+stage_start=$(now)
+step stage.start "{\"t\": $stage_start, \"run_id\": \"$RUN_ID\"}"
+# Phone pushes: the hub (host network) sends them to the fake's sink instead of ntfy.sh, so each push the hub
+# hands to ntfy is counted once there (without a topic the hub answers delivered=false and the connector retries,
+# so audit rows count attempts, not pushes). The hub's settings cache lives 30 s.
+hm ntfy.setup ntfy_setup "{\"server\": \"$CTL/ntfy\"}"
+sleep 35
+
+# -- A. G-admit through the stack -------------------------------------------------------------------------
+ts "== hub A: G-admit through the stack (an undeclared sensor through the real broker; an unbound machine)"
+tA=$(now); since_log=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+docker exec -i "$APPC" python - > "$H/admit_exec.txt" 2>&1 <<'EOF'
+from bdh_sdk import appliances as ap, rpc
+rpc.install()   # the app's real broker client (without it the SDK uses its in-memory test backend)
+ok = ap.report("smarthq-sa000003n", {"online": True, "not_in_contract": 7})
+print("report returned", ok)
+EOF
+sleep 2
+docker logs --since "$since_log" bdh-e2e-hub 2>&1 | grep -E 'appliances.report' > "$H/admit_hub_log.txt" || true
+step A.exec "{\"exec\": $(python3 -c "import json,sys; print(json.dumps(open(sys.argv[1]).read()[-400:]))" "$H/admit_exec.txt"), \"hub_log\": $(python3 -c "import json,sys; print(json.dumps(open(sys.argv[1]).read().splitlines()[-4:]))" "$H/admit_hub_log.txt")}"
+hm A.stored sensor_absent
+tU=$(now)
+setv $LEFT 0x2001 05; setv $LEFT 0x2000 02
+sleep 20
+setv $LEFT 0x2001 00; setv $LEFT 0x2000 04
+sleep 20
+step A.left_events "$(fake_events_since "$tU")"
+hm A.unbound unbound "{\"names\": [\"BDL Left\"], \"since\": $tU}"
+idle $LEFT
+
+# -- B. freshness matrix ---------------------------------------------------------------------------------
+ts "== hub B: freshness (§3.3): F1 asleep, F2 list offline, F3 running then silent, F4 removed"
+ctl "/machine?mac=$F1&serial=GT000001N&nickname=GateF1" >/dev/null
+ctl "/machine?mac=$F2&serial=GT000002N&nickname=GateF2" >/dev/null
+ctl "/machine?mac=$F3&serial=GT000003N&nickname=GateF3&state=02" >/dev/null
+ctl "/machine?mac=$F4&serial=GT000004N&nickname=GateF4" >/dev/null
+setv $F3 0x2001 05
+ctl /drop >/dev/null
+end=$(( $(date +%s) + 240 ))
+until hm B.found serials >/dev/null; python3 -c "import json,sys; s=json.loads(sys.argv[1])['serials']; sys.exit(0 if all(x in s for x in ['GT000001N','GT000002N','GT000003N','GT000004N']) else 1)" "$LAST" 2>/dev/null; do
+    [ "$(date +%s)" -lt "$end" ] || break; sleep 10
+done
+hm B.listen listen '{"names": ["GateF1", "GateF2", "GateF3", "GateF4"]}'
+# the report sampler: every change of each bound machine's newest reading, STALE, online and state
+{ echo 'PHASE="sample"'; echo "import json as _j; ARG=_j.loads('{\"secs\": 2700}')"; cat "$here/hubmode.py"; } \
+    | docker exec -i bdh-e2e-hub /app/.venv/bin/python manage.py shell 2>/dev/null | grep --line-buffered '^SAMPLE ' > "$H/samples_hub.txt" &
+hsampler=$!
+sleep 90
+hm B.reporting fresh
+tChange=$(now)
+ctl "/machine?mac=$F2&online=OFFLINE" >/dev/null
+ctl "/machine_remove?mac=$F4" >/dev/null
+ctl /drop >/dev/null
+sleep 45
+ctl /drop >/dev/null
+sleep 45
+tSil=$(now)
+ctl "/silence?mac=$F3&on=1" >/dev/null
+step B.marks "{\"change\": $tChange, \"silence\": $tSil}"
+ts "waiting 21.5 min: F3's quiet timer (600 s) + snapshot timeout, then the hub's 600 s STALE"
+for i in $(seq 1 13); do sleep 100; hm "B.fresh$i" fresh >/dev/null; done
+hm B.end fresh
+step B.fake_events "$(fake_events_since "$tChange" | python3 -c "import json,sys; print(json.dumps([e for e in json.load(sys.stdin) if 'F' in e['what'][-14:] or 'snapshot' in e['what'] or 'machine' in e['what']]))")"
+ctl "/silence?mac=$F3&on=0" >/dev/null
+step B.unsilence "{\"t\": $(now)}"
+
+# -- C. vendor outage ------------------------------------------------------------------------------------
+ts "== hub C: vendor outage (no websocket endpoint for 11 min): nothing re-reported, STALE"
+tOut=$(now)
+ctl "/wss?r=503&n=1000" >/dev/null
+ctl /drop >/dev/null
+for i in $(seq 1 7); do sleep 100; hm "C.fresh$i" fresh >/dev/null; done
+hm C.end fresh
+ctl "/wss?clear=1" >/dev/null
+tBack=$(now)
+step C.marks "{\"outage\": $tOut, \"back\": $tBack}"
+sleep 150
+hm C.recovered fresh
+kill "$hsampler" 2>/dev/null || true   # its shell in the hub ends by itself (secs) or with the hub stop in D2
+
+# -- D. crash/handoff on Home Washer Dryer (01) ----------------------------------------------------------
+ts "== hub D: crash/handoff (§4.4) on Home Washer Dryer"
+idle $M01; sleep 5
+# D1: connector crash before the commit -> no pop-up
+t=$(now); run_finish $M01
+docker pause "$APPC" >/dev/null; finish $M01; sleep 3
+docker kill "$APPC" >/dev/null 2>&1 || { docker unpause "$APPC" >/dev/null; docker kill "$APPC" >/dev/null; }
+step D1.killed "{\"state\": \"$(docker inspect -f '{{.State.Status}}' "$APPC")\"}"
+app_up D1.up; sleep 75
+ops D1.ops "$t"
+idle $M01; sleep 5
+# D2: commit with the broker (hub) down, crash after the commit before the send -> one pop-up after restart
+t=$(now); run_finish $M01
+docker stop -t 10 bdh-e2e-hub >/dev/null
+finish $M01
+# The finish is committed once the outbox holds a row for it: the saved event (event:done:...) or, once planned,
+# its deliveries (popup:done:..., done:..., spoken:done:...). Rows only: keys and states, nothing else.
+end=$(( $(date +%s) + 60 )) committed='{"rows": [], "read": false}'
+while [ "$(date +%s)" -lt "$end" ]; do
+    committed=$(docker run --rm --label "org.blackdiamondhub.gate-run=$RUN_ID" -v "$DATA_VOL:/d:ro" alpine cat /d/smarthq.json 2>/dev/null \
+        | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({'read': True, 'rows': [[i.get('key','').split(':')[0] + ':' + i.get('key','').split(':')[1], i.get('state')] for i in d.get('outbox', []) if 'done:' in str(i.get('key',''))]}))" 2>/dev/null \
+        || echo '{"rows": [], "read": false}')
+    python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1])['rows'] else 1)" "$committed" && break; sleep 3
+done
+docker kill "$APPC" >/dev/null
+step D2.committed "$committed"
+docker start bdh-e2e-hub >/dev/null
+for i in $(seq 1 90); do curl -fs -o /dev/null http://localhost:8000/healthz && break; sleep 2; done
+app_up D2.up; sleep 90
+ops D2.ops "$t"
+idle $M01; sleep 5
+# D3: disconnect between the finish and the send -> dropped
+t=$(now); run_finish $M01
+docker pause "$APPC" >/dev/null; finish $M01; sleep 2
+hm D3.off off_direct '{"name": "Home Washer Dryer"}'
+docker unpause "$APPC" >/dev/null; sleep 90
+ops D3.ops "$t"
+hm D3.relisten listen '{"names": ["Home Washer Dryer"]}'
+idle $M01; sleep 30
+# D4: disconnect -> connect (same key, new binding_gen) while the finish is held -> dropped, nothing to the new binding
+hm D4.serials serials
+serials=$(jget "$LAST" "['serials']" | python3 -c "import ast,json,sys; print(json.dumps(ast.literal_eval(sys.stdin.read())))")
+t=$(now); run_finish $M01
+docker pause "$APPC" >/dev/null; finish $M01; sleep 2
+hm D4.off off_direct '{"name": "Home Washer Dryer"}'
+hm D4.on on_direct "{\"name\": \"Home Washer Dryer\", \"serials\": $serials}"
+docker unpause "$APPC" >/dev/null; sleep 90
+ops D4.ops "$t"
+idle $M01
+
+# -- E. Accept lifetime -----------------------------------------------------------------------------------
+ts "== hub E: Accept (§1.7.4), MFA off, GE's terms page on"
+ctl "/signin?mfa=0&terms=1" >/dev/null
+tE=$(now)
+wipe_store E0
+p=$(password_posts)
+hm E1.save save '{"password": "X"}'
+# E0's restart just signed in with the old password, so the new one may go out only 600 s after that
+ts "the connector may POST the new password only 600 s after the last one; waiting"
+wait_password_post E1.p1 720 "$p"
+card_until E1.terms 90 "d['state'] == 'needs_terms' and d['challenge']"
+# save-first: the admin's save lands before the tap -> stale, nothing sent to GE
+hm E2.card card '{"slot": "a"}'
+hm E2.save save '{"password": "Y"}'
+tT=$(now)
+hm E2.tap tap '{"slot": "a", "action": "accept"}'
+step E2.fake "$(fake_events_since "$tT")"
+p=$(password_posts)
+ts "the connector may POST the new password only 600 s after the last one; waiting"
+wait_password_post E2.p2 720 "$p"
+card_until E2.terms 90 "d['state'] == 'needs_terms' and d['challenge']"
+# tap-first: Accept is dispatched (holding the install row) before a same-value save; the save waits behind it.
+# Same value: E0-E2 used the day's 3 password sign-ins, so a new password would wait a day (plan §1.8.1 limits);
+# the new-password path is E1/E2's.
+hm E3.card card '{"slot": "b"}'
+docker pause "$APPC" >/dev/null
+tT=$(now)
+( hm E3.tap tap '{"slot": "b", "action": "accept"}' >/dev/null ) &
+tapjob=$!
+sleep 1
+( hm E3.save save '{"password": "Y"}' >/dev/null ) &
+savejob=$!
+sleep 3
+docker unpause "$APPC" >/dev/null
+wait $tapjob $savejob
+step E3.fake "$(fake_events_since "$tT")"
+ctl "/signin?mfa=0&terms=0" >/dev/null
+p=$(password_posts)
+card_until E3.ok 120 "d['state'] == 'ok'"
+sleep 60
+step E3.p3 "{\"password_posts\": $(password_posts), \"before\": $p}"
+ops E.ops "$tE"
+step E.ntfy "$(ntfy_since "$tE")"
+
+# -- F. MFA lifetime --------------------------------------------------------------------------------------
+ts "== hub F: MFA (§1.8.6), MFA on"
+ctl "/signin?mfa=1&terms=0" >/dev/null
+tF=$(now)
+p=$(password_posts)
+# GE revokes the token: queued while the app is stopped, so the restart's first refresh grant (it holds no
+# access token after a restart) gets the 400. The store is kept: a wiped store has a new salt, so the vault's
+# session record no longer matches and the connector would treat it as a first sign-in (no refresh, no push).
+docker stop -t 10 "$APPC" >/dev/null
+age_passwords F0
+ctl "/refresh?r=400" >/dev/null
+step F0.revoke "{\"running_during_revoke\": $(docker inspect -f '{{.State.Running}}' "$APPC"), \"queue\": $(fake | python3 -c "import json,sys; print(json.dumps(json.load(sys.stdin)['refresh_queue']))")}"
+docker start "$APPC" >/dev/null
+# the refused refresh makes one automatic password sign-in (E's debits were aged a day, so no gap or daily limit)
+ts "waiting for the automatic password sign-in"
+wait_password_post F1.p1 720 "$p"
+step F1.refresh "$(fake | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({'queue': d['refresh_queue'], 'refresh_grants': d['stats'].get('refresh_grants', 0)}))")"
+card_until F1.mfa 90 "d['state'] == 'needs_mfa' and d['stage'] == 'send' and d['challenge']"
+# stalled Send: the app frozen past the hub's 30 s timeout -> no_answer; after it thaws, nothing goes to GE
+hm F2.card card '{"slot": "a"}'
+docker pause "$APPC" >/dev/null
+tT=$(now)
+( hm F2.tap tap '{"slot": "a", "action": "mfa_send"}' >/dev/null ) &
+tapjob=$!
+sleep 35
+docker unpause "$APPC" >/dev/null
+wait $tapjob
+sleep 15
+step F2.fake "$(fake_events_since "$tT")"
+# not_lan: public peer, X-Forwarded-For, Cloudflare header -> refused before the challenge is touched
+hm F3.card card '{"slot": "b"}'
+for v in public xff cf; do hm "F3.$v" tap "{\"slot\": \"b\", \"action\": \"mfa_send\", \"variant\": \"$v\"}"; done
+# save-first on Send with a new password -> stale, nothing sent
+hm F4.card card '{"slot": "c"}'
+hm F4.save save '{"password": "X"}'
+tT=$(now)
+hm F4.tap tap '{"slot": "c", "action": "mfa_send"}'
+step F4.fake "$(fake_events_since "$tT")"
+p=$(password_posts)
+wait_password_post F4.p2 720 "$p"
+card_until F4.mfa 90 "d['state'] == 'needs_mfa' and d['stage'] == 'send' and d['challenge']"
+ts "the Send's own password POST may go only 600 s after the last one; waiting"
+sleep 610
+# tap-first Send with a same-value save: Send dispatched first (password, chooser, A, B), then the save
+hm F5.card card '{"slot": "d"}'
+docker pause "$APPC" >/dev/null
+tT=$(now)
+( hm F5.tap tap '{"slot": "d", "action": "mfa_send"}' >/dev/null ) &
+tapjob=$!
+sleep 1
+( hm F5.save save '{"password": "X"}' >/dev/null ) &
+savejob=$!
+sleep 3
+docker unpause "$APPC" >/dev/null
+wait $tapjob $savejob
+step F5.fake "$(fake_events_since "$tT")"
+card_until F5.code 90 "d['state'] == 'needs_mfa' and d['stage'] == 'code' and d['challenge']"
+# stalled Verify: frozen past the 15 s timeout -> no_answer; nothing verified after it thaws
+hm F6.card card '{"slot": "e"}'
+docker pause "$APPC" >/dev/null
+tT=$(now)
+( hm F6.tap tap '{"slot": "e", "action": "mfa_verify", "code": "good"}' >/dev/null ) &
+tapjob=$!
+sleep 20
+docker unpause "$APPC" >/dev/null
+wait $tapjob
+sleep 10
+step F6.fake "$(fake_events_since "$tT")"
+card_until F6.code 60 "d['state'] == 'needs_mfa' and d['stage'] == 'code' and d['challenge']"
+# wrong code (spaces and CRLF around it), then the right one
+hm F7.card card '{"slot": "f"}'
+hm F7.tap tap '{"slot": "f", "action": "mfa_verify", "code": "wrong"}'
+hm F8.card card '{"slot": "g"}'
+tT=$(now)
+hm F8.tap tap '{"slot": "g", "action": "mfa_verify", "code": "good"}'
+card_until F8.ok 120 "d['state'] == 'ok'"
+step F8.fake "$(fake_events_since "$tT")"
+ops F.ops "$tF"
+step F.ntfy "$(ntfy_since "$tF")"
+
+# R9-1 sweep: the wrong code in any form, anywhere but the fake's own memory
+ts "== hub F9: wrong-code sweep (app, hub, supervisor, gateway logs, the hub database, /data, tap replies)"
+sw=$H/sweep
+mkdir -p "$sw"
+docker logs "$APPC" > "$sw/app.log" 2>&1
+docker logs bdh-e2e-hub > "$sw/hub.log" 2>&1
+docker logs bdh-e2e-supervisor > "$sw/supervisor.log" 2>&1
+docker logs bdh-gateway > "$sw/gateway.log" 2>&1
+docker exec bdh-e2e-db pg_dump -U postgres hub > "$sw/hub.sql" 2>/dev/null
+docker run --rm --label "org.blackdiamondhub.gate-run=$RUN_ID" -v "$DATA_VOL:/d:ro" alpine sh -c 'cat /d/* 2>/dev/null' > "$sw/data.txt"
+hits=$(grep -lP '9\s*4\s*7\s*1\s*2\s*6' "$sw"/* 2>/dev/null | xargs -r -n1 basename | python3 -c "import json,sys; print(json.dumps(sys.stdin.read().split()))")
+step F9.sweep "{\"files\": $(ls "$sw" | python3 -c "import json,sys; print(json.dumps(sys.stdin.read().split()))"), \"hits\": $hits, \"sql_bytes\": $(wc -c < "$sw/hub.sql"), \"data_bytes\": $(wc -c < "$sw/data.txt")}"
+rm -f "$sw/hub.sql" "$sw/data.txt"   # not kept: the run dir holds no database dump or store copy
+step stage.end "{\"t\": $(now)}"
+python3 "$here/hubeval.py" "$run" | tee "$H/summary.txt"

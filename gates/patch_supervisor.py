@@ -37,5 +37,51 @@ def _gate_test_ca(plan, spec):
     return dict(spec, environment=env, mounts=mounts)
 '''
 assert text.count(old) == 1, "app_container() moved: re-check the overlay"
-src.write_text(text.replace(old, new))
+text = text.replace(old, new)
+# Run ownership (reviewer item 5): with BDH_GATE_RUN_ID set (run_gates.sh only), every container, network and
+# volume this supervisor creates carries org.blackdiamondhub.gate-run=<run id>, so the harness removes exactly
+# what its own run made. Injected at docker-py's API layer, so no template, spec or spec stamp changes
+# (specdiff.py checks the running container's labels differ from the template's by this one label only).
+text += '''
+
+GATE_RUN_LABEL = "org.blackdiamondhub.gate-run"
+
+
+def _gate_run_labels():
+    """GATE-TEST IMAGE ONLY (never published): label everything this supervisor creates with the run id."""
+    import functools
+    import inspect
+    import os
+
+    run = os.environ.get("BDH_GATE_RUN_ID")
+    if not run:
+        return
+    from docker.api.container import ContainerApiMixin
+    from docker.api.network import NetworkApiMixin
+    from docker.api.volume import VolumeApiMixin
+
+    for cls, name in ((ContainerApiMixin, "create_container"), (NetworkApiMixin, "create_network"),
+                      (VolumeApiMixin, "create_volume")):
+        fn = getattr(cls, name)
+        if getattr(fn, "_gate_run", False):
+            continue
+        sig = inspect.signature(fn)
+
+        def wrap(fn=fn, sig=sig):
+            @functools.wraps(fn)
+            def w(*a, **kw):
+                b = sig.bind(*a, **kw)
+                labels = b.arguments.get("labels") or {}
+                labels = dict.fromkeys(labels, "") if isinstance(labels, (list, tuple)) else dict(labels)
+                labels[GATE_RUN_LABEL] = run
+                b.arguments["labels"] = labels
+                return fn(*b.args, **b.kwargs)
+            w._gate_run = True
+            return w
+        setattr(cls, name, wrap())
+
+
+_gate_run_labels()
+'''
+src.write_text(text)
 print("patched", src)

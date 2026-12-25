@@ -1,8 +1,16 @@
 # §5.3 gate harness (builder.mi only)
 
 Gate checks for the smarthq connector, run against a full local hub stack with a fake GE.
-It covers memory and pids, read-only filesystem, start, egress, admission, spec, the finish
-across a broker stop, and secrets in logs.
+Everything runs on the exact image under test (by digest for D); nothing is imported from a checkout.
+
+| Stage | Covers |
+|---|---|
+| main (`run_gates.sh`) | memory and pids, read-only filesystem, start, egress, admission, spec, the finish across a broker stop, secrets in logs |
+| app mode (`app_mode.sh`) | the app-mode replay inside the candidate container |
+| hub stage A | G-admit through the stack: an undeclared sensor value is rejected by the real broker; an event on an unbound machine sends no report and no push |
+| hub stages B-C | §3.3 freshness matrix (asleep, list offline, running and silent, removed) and the vendor outage |
+| hub stage D | §4.4 connector crash/handoff (before and after commit, broker down, disconnect, new binding) |
+| hub stages E-F | §1.7.4 Accept and §1.8.6 MFA lifetimes, with MFA enabled in the fake GE |
 
 This directory is **not** part of the connector:
 - `pyproject.toml` packages only `smarthq*` (`gates*` is excluded) and `MANIFEST.in` prunes it.
@@ -23,15 +31,57 @@ MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
 ```
 
 - `MODE=recorded` runs the replay x1, stops the broker for 300 s and lasts at least 2 h. The memory cap is
-  decided from its `mem-band` line.
+  decided from its `mem-band` line. It refuses to start (exit 2) without a `@sha256:` digest ref.
+- A dry run takes about 2 h including app mode and the hub stage. `APP_MODE=0` / `HUB_STAGE=0` skip them;
+  `KEEP_STACK=1` leaves the stack up for debugging.
+- `summarize.py <run dir>` can be re-run on any run's artifacts.
 - Run it under `nohup`.
 - The other knobs are listed at the top of `run_gates.sh`: `GATE_WORK`, `HUB_REF`, `SUP_REF`, `SDK_REF`
   and `TOOLS_IMAGE`.
 - Output goes to `$GATE_WORK/gates/out/<UTC time>-<mode>/`:
-  - `gate.log` and `summary.txt` (one PASS/FAIL/INFO line per gate);
+  - `gate.log` and `summary.txt` (one PASS/FAIL/INFO line per gate, then `RESULT`);
   - `samples.csv` (cgroup memory and pids every 5 s);
+  - `hub/steps.txt` and `hub/summary.txt` (the hub stage's raw steps and its rows);
   - `gspec.txt` (the spec diff), `supervisor-overlay.diff`, and the app, supervisor and gateway logs.
 - The fake GE uses fixed test values only. No real account, password or token is involved.
+
+## Hub-stage notes
+
+- **Phone pushes are counted at a sink, not in the audit.** At the start of the hub stage the hub's
+  `ntfy_server` points at the fake GE's `/ntfy` route, with a test topic in the vault. Without a topic the
+  hub answers `no_topic`, the connector's outbox retries, and each `notify.phone` audit row counts an
+  attempt, not a push. The sink records title, priority, whether a click URL was set, and the body; the
+  topic is not kept.
+- **Revoking the token (F0) is done by restart, not by wiping the store.** The app is stopped, the fake GE
+  queues one refresh 400, and the app starts again. Wiping the store makes a new salt, which changes the
+  credential MAC and the vault record name, so the connector would do a first sign-in (no push by design).
+- **The password budget.** The plan allows 3 password sign-ins per hub per rolling 24 h. E uses all three
+  (install, two new passwords), so E3's tap-first save is a same-value save, and F0, with the app stopped,
+  moves the stored password debits back a day (`age_passwords`) to stand in for the next day.
+- Sign-in pushes are told apart from the hub's own pushes (an appliance with no fresh readings) by their title.
+- The running-and-silent row (§3.3) is bounded at the moment the silence is lifted (`B.unsilence`).
+
+## Ownership and cleanup
+
+- Each run has a `RUN_ID` (`gate-<UTC time>-<random>`, in `run_id.txt`). Every container, network and
+  volume it creates carries the label `org.blackdiamondhub.gate-run=<RUN_ID>`.
+- The stack uses fixed names, so before starting, the run refuses (exit 3) if any of its names or ports
+  are already in use, and lists them. It never removes anything it didn't create.
+- At exit, `gates/cleanup.sh <RUN_ID>` removes only resources with that label. It stops the catalog HTTP
+  server only if that process is an `http.server` whose working directory is the run's own catalog dir.
+  There is no blanket `bdh.managed=1` or name-pattern removal.
+
+## Fail closed
+
+`summary.txt` ends with `RESULT PASS|FAIL`. Missing evidence is FAIL, not skipped:
+- `recorded-on-D`: recorded mode needs a digest ref and a memory sample span of at least 2 h.
+- G-spec: both the start and the end spec checks must PASS.
+- G-finish: exactly one `alerts.push` in the audit, allowed, created after the hub is back. A denial, a
+  duplicate or an early push fails.
+- G-egress: every report row is an allowlisted GE host on 443, the gateway log runs from boot, and it
+  has no refused CONNECT and no attempt at the foreign callback host.
+- audit and app log: missing or empty fails.
+- Dry mode also needs app mode (rc 0) and the hub stage (all rows PASS).
 
 ## The supervisor overlay (gate-test image)
 
@@ -63,7 +113,13 @@ bdh-supervisor locally with this overlay as `bdh-supervisor:gate-test-<sha>`. Th
 - The overlay applies only when the app is `smarthq` **and** `BDH_GATE_TEST_CA=1` is set. Only the
   harness sets that flag on the stack's supervisor.
 - G-spec (`specdiff.py`) diffs the running app container against the real, unpatched template. It must
-  show exactly `SSL_CERT_FILE` and the read-only `/gate-ca` mount, and the diff goes into the gate log.
+  show exactly `SSL_CERT_FILE` and the read-only `/gate-ca` mount, plus the run label below, and the
+  diff goes into the gate log.
+- Second overlay, run ownership: with `BDH_GATE_RUN_ID` set (only by `run_gates.sh`), the supervisor's
+  docker-py `create_container`, `create_network` and `create_volume` calls add the label
+  `org.blackdiamondhub.gate-run=<RUN_ID>`. It works at the API layer, so templates, specs and spec stamps
+  are unchanged. The full source is in `patch_supervisor.py`, and each run saves its applied diff as
+  `supervisor-overlay.diff`.
 
 **Never push the gate-test supervisor image** or the `smarthq-gates-tools` helper image anywhere: not
 GHCR, not any other registry. They exist only on builder.mi.
@@ -79,6 +135,10 @@ GHCR, not any other registry. They exist only on builder.mi.
 | `fakege_server.py` | Fake GE (accounts, api, websocket) replaying `smarthq/tests/fixtures/m0b_replay.json` |
 | `mkcerts.py` | The fake GE's test CA and certificate |
 | `admit.py` | Hub-side phases: credentials, admission, Listen, egress, audit |
+| `app_mode.sh` | The app-mode replay inside the candidate container |
+| `hub_stage.sh`, `hubmode.py` | Hub stages A-F (raw steps in `hub/steps.txt`) |
+| `hubeval.py` | Turns `hub/steps.txt` into PASS/FAIL rows (`hub/summary.txt`) |
+| `cleanup.sh` | Label-scoped cleanup of one run |
 | `specdiff.py` | G-spec |
-| `summarize.py` | `summary.txt`, including the `mem-band` line |
+| `summarize.py` | `summary.txt`, including the `mem-band` line and the final `RESULT` |
 | `tools.Dockerfile` | Helper image for the fake GE and certs |

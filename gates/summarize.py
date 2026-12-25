@@ -1,5 +1,6 @@
 """Gate summary from a run_gates.sh run dir. Prints one line per gate with PASS/FAIL/INFO and the numbers."""
 import csv
+import datetime
 import json
 import pathlib
 import re
@@ -9,12 +10,33 @@ import sys
 run = pathlib.Path(sys.argv[1])
 MB = 2 ** 20
 MEMORY_MB = 128
+MODE = (run / "mode.txt").read_text().strip() if (run / "mode.txt").exists() else run.name.rsplit("-", 1)[-1]
+RECORDED_SPAN_S = 2 * 3600
+HUB_ROWS = 25   # hubeval.py's PASS/FAIL rows (admit 2, fresh 5, crash 4, accept 4, mfa 10): all present and PASS
 try:  # the manifest's limit when the run dir has it
     _m = json.loads((run / "extra" / "bdh-app.json").read_text())
     MEMORY_MB = int(_m.get("memory_mb") or (_m.get("manifest") or {}).get("memory_mb") or MEMORY_MB)
 except (OSError, ValueError, TypeError):
     pass
 lines = []
+
+
+def t0_epoch():
+    """The run's start (gate.log offsets "+Ns" count from it): t0.txt, else the run dir's UTC timestamp."""
+    if (run / "t0.txt").exists():
+        return int((run / "t0.txt").read_text().split()[0])
+    return int(datetime.datetime.strptime(run.name[:15], "%Y%m%d-%H%M%S")
+               .replace(tzinfo=datetime.timezone.utc).timestamp())
+
+
+def gate_log_at(pattern):
+    """Epoch of the first gate.log line matching ``pattern``, or None."""
+    p = run / "gate.log"
+    for line in p.read_text(errors="replace").splitlines() if p.exists() else ():
+        m = re.match(r"\[\d\d:\d\d:\d\d \+(\d+)s\] (.*)", line)
+        if m and re.search(pattern, m.group(2)):
+            return t0_epoch() + int(m.group(1))
+    return None
 
 
 def gate(name, ok, detail):
@@ -55,9 +77,18 @@ if rows:
          f"current p5 {q(0.05):.1f} / p50 {q(0.5):.1f} / p95 {q(0.95):.1f} / p99 {q(0.99):.1f} / max {srt[-1]:.1f} MB; "
          f"peak {peak:.1f} MB; first 30 min median {statistics.median(head):.1f} MB, last 30 min median "
          f"{statistics.median(tail):.1f} MB; span {(t[-1] - t[0]) / 3600:.2f} h")
+    span = t[-1] - t[0]
 else:
     gate("G-mem", False, "no samples")
     gate("G-pids", False, "no samples")
+    span = 0
+cand = (run / "candidate.txt").read_text().split() if (run / "candidate.txt").exists() else []
+if MODE == "recorded":
+    gate("recorded-on-D", bool(cand) and "@sha256:" in cand[0] and span >= RECORDED_SPAN_S,
+         f"candidate {cand[0] if cand else 'missing'}; sample span {span / 3600:.2f} h (needs a digest ref and "
+         f">= {RECORDED_SPAN_S / 3600:.0f} h)")
+else:
+    gate("candidate", bool(cand), f"{' '.join(cand) or 'missing'}")
 
 raw = (run / "docker_diff.txt").read_text().splitlines() if (run / "docker_diff.txt").exists() else ["? (missing)"]
 # Docker's own entries, not app writes: the init binary `init: true` injects, its parent dirs, and the
@@ -83,24 +114,45 @@ gate("G-start", bool(inst), f"app_install passed the supervisor's start gate (st
 stats = json.loads((run / "fakege_stats.json").read_text()) if (run / "fakege_stats.json").exists() else {}
 s, hosts = stats.get("stats", {}), stats.get("hosts", {})
 evil = {k: v for k, v in hosts.items() if k.startswith("evil.example")}
+ALLOW = {"accounts.brillion.geappliances.com", "api.brillion.geappliances.com",
+         "ws-us-west-2.brillion.geappliances.com"}
+
+
+def evil_hosts_absent(rows):  # every recorded CONNECT (allowed or refused) is to an allowlisted name on 443
+    return all(r[0] == "connect" and r[1] in ALLOW and r[3] == 443 for r in rows)
 eg = phase("egress") or {}
 erows = eg.get("rows") or []
-gate("G-egress", bool(eg.get("pass")) and not evil and s.get("ws_redirects_sent", 0) >= 1,
+gw_log = (run / "gateway.log").read_text(errors="replace") if (run / "gateway.log").exists() else ""
+gw_complete = "INFO gateway " in gw_log.split("\n", 1)[0]   # the boot line: the log covers the whole run
+refused = [l for l in gw_log.splitlines() if " refused: " in l]
+gate("G-egress", bool(eg.get("pass")) and bool(erows) and not evil and evil_hosts_absent(erows)
+     and gw_complete and not refused and s.get("ws_redirects_sent", 0) >= 1,
      f"report rows {[(r[0], r[1], r[3], r[4], r[5]) for r in erows]}; gateway reports {eg.get('reports')}; "
-     f"evil.example reached {sum(evil.values())}x; password POSTs in the run {s.get('password_posts')} (1 refused at the foreign callback); "
+     f"evil.example reached {sum(evil.values())}x; gateway log from boot {gw_complete}, refused CONNECT/requests "
+     f"{len(refused)}; password POSTs in the run {s.get('password_posts')} (1 refused at the foreign callback); "
      f"ws 3xx sent {s.get('ws_redirects_sent', 0)}")
 
 adm = phase("admit") or {}
 gate("G-admit", bool(adm.get("pass")), json.dumps({k: adm.get(k) for k in (
-    "appliances", "proposals_left", "reports_accepted", "unknown_sensor", "controls", "execute_hook",
-    "values_on_other_machines")}, default=str))
+    "appliances", "proposals_left", "reports_accepted", "controls", "execute_hook",
+    "values_on_other_machines")}, default=str) + "; the undeclared-sensor and unbound-machine cases are hub stage A")
 fnd = phase("found") or {}
 lst = phase("listen") or {}
 gate("discover", len(fnd.get("proposals") or []) == 3, f"{fnd.get('proposals')}")
 gate("listen", bool(lst.get("ok")), f"{lst}")
 
-spec = (run / "gspec.txt").read_text() if (run / "gspec.txt").exists() else ""
-gate("G-spec", "G-spec: PASS" in spec, "diff vs the real template: see gspec.txt (SSL_CERT_FILE + /gate-ca only)")
+
+def spec_result(name):
+    p = run / name
+    t = p.read_text() if p.exists() else ""
+    return "PASS" if "G-spec: PASS" in t and "FAIL" not in t else ("FAIL" if t else "missing")
+
+
+spec_start, spec_end = spec_result("gspec.txt"), spec_result("gspec_end.txt")
+_labelled = (run / "gspec.txt").exists() and "org.blackdiamondhub.gate-run" in (run / "gspec.txt").read_text()
+gate("G-spec", spec_start == "PASS" and spec_end == "PASS",
+     f"at start {spec_start}, at end {spec_end}: diff vs the real template, SSL_CERT_FILE + /gate-ca"
+     + (" + the run label only" if _labelled else " only (run predates run-ID labels)"))
 
 gate("recorded", s.get("refresh_grants", 0) >= 1 and s.get("ws_connections", 0) >= 3
      and s.get("deltas_published", 0) == 9,
@@ -108,17 +160,30 @@ gate("recorded", s.get("refresh_grants", 0) >= 1 and s.get("ws_connections", 0) 
      f"{s.get('ws_connections', 0)}, snapshots {s.get('snapshot_requests', 0)}, deltas {s.get('deltas_published', 0)}, "
      f"drops {s.get('drops', 0)}, pings {s.get('pings', 0)}, refused api {s.get('refused_api', 0)}, "
      f"final 0x2000 {stats.get('state_2000')}")
-aud = phase("audit") or {}
+aud = phase("audit")
 ops = {}
-for _, op, ok in aud.get("entries") or ():
+entries = (aud or {}).get("entries") or []
+for _, op, ok in entries:
     ops[f"{op}:{'ok' if ok else 'denied'}"] = ops.get(f"{op}:{'ok' if ok else 'denied'}", 0) + 1
-gate("audit", None, f"smarthq audit ops {ops}")
-# Plan §5.3 Recorded: the broker is stopped while a finish is queued; the finish must still reach the hub
-# (the pop-up, alerts.push) once the broker is back. Speech is off here (no speakers in the stack), phone
-# "done" is off by default, so the pop-up is the finish's only delivery.
-alerts_ops = {k: v for k, v in ops.items() if k.startswith("alerts")}
-gate("G-finish", bool(alerts_ops), f"finish delivered across the broker stop: alerts ops {alerts_ops or 'none'}; "
-     f"app log: {[l for l in app_log.splitlines() if 'queue entry' in l or 'finish' in l][:4]}")
+gate("audit", None if aud is not None else False, f"smarthq audit ops {ops if aud is not None else 'missing'}")
+# Plan §5.3 Recorded: the broker is stopped while a finish is queued; the finish must reach the hub once, as one
+# pop-up (alerts.push), after the broker is back. Speech is off here (no speakers in the stack), phone "done" is
+# off by default, so the pop-up is the finish's only delivery. A denial or a second pop-up fails.
+back = gate_log_at(r"^ok: hub back")
+stopped = gate_log_at(r"^stopping the hub")
+
+
+def at(iso):
+    return datetime.datetime.fromisoformat(iso).timestamp()
+
+
+pushes = [(c, ok) for c, op, ok in entries if op == "alerts.push"]
+after_ok = [c for c, ok in pushes if ok and back and at(c) >= back - 1]
+gate("G-finish", back is not None and len(after_ok) == 1 and len(pushes) == 1,
+     f"hub stopped {stopped and datetime.datetime.fromtimestamp(stopped, datetime.timezone.utc):%H:%M:%S}Z, back "
+     f"{back and datetime.datetime.fromtimestamp(back, datetime.timezone.utc):%H:%M:%S}Z; alerts.push entries "
+     f"{pushes or 'none'} (needs exactly one, allowed, after the hub is back); app log: "
+     f"{[l for l in app_log.splitlines() if 'queue entry' in l or 'finish' in l][:4]}")
 
 # Secret hygiene: the fake's fixed test secrets must appear in no log.
 fake_secrets = ["hunter2-Pw", "RT-SECRET", "AT-SECRET", "AUTHCODE77", "stefan.real@example.com",
@@ -133,5 +198,23 @@ for f in ("app.log", "supervisor.log", "gateway.log", "gate.log", "stack.log"):
                 hits[f"{f}:{sec[:4]}…"] = t.count(sec)
 gate("secrets", not hits, f"fake secret values in logs: {hits or 'none'}")
 tracebacks = app_log.count("Traceback")
-gate("app-log", None, f"{len(app_log.splitlines())} lines, {tracebacks} tracebacks")
+gate("app-log", None if app_log else False, f"{len(app_log.splitlines())} lines, {tracebacks} tracebacks")
+
+# App mode and hub mode (dry runs): D's packaged suite, and the hub-stage rows (hubeval.py), each mapped to the plan.
+if MODE == "dry":
+    am = (run / "app_mode.txt").read_text() if (run / "app_mode.txt").exists() else ""
+    gate("app-mode", "rc 0" in am and re.search(r"^OK", am, re.M) is not None,
+         f"§5.3 app mode (replay §4.2-4.4, sign-in/Accept/MFA §1.4/§1.7.4/§1.8.6 with MFA pages, crash/handoff, "
+         f"freshness) from the image's own site-packages: {' | '.join(am.strip().splitlines()[-4:]) or 'missing'}")
+    hs = (run / "hub" / "summary.txt").read_text() if (run / "hub" / "summary.txt").exists() else ""
+    rows_h = [l for l in hs.splitlines() if re.match(r"\S+\s+(PASS|FAIL|INFO) ", l)]
+    gate("hub-mode", bool(rows_h) and not any(" FAIL " in l for l in rows_h)
+         and sum(" PASS " in l for l in rows_h) == HUB_ROWS,
+         f"{sum(' PASS ' in l for l in rows_h)}/{HUB_ROWS} PASS, {sum(' FAIL ' in l for l in rows_h)} FAIL (hub/summary.txt)"
+         if rows_h else "missing hub/summary.txt")
+    lines.extend("  " + l for l in rows_h)
+else:
+    gate("app/hub", None, f"not part of mode {MODE} (dry runs carry them)")
 print("\n".join(lines))
+fails = [m.group(1) for m in (re.match(r"(\S+)\s+FAIL\s", l) for l in lines) if m]
+print(f"RESULT {'PASS' if not fails else 'FAIL'} (mode {MODE}; {len(fails)} failed: {fails})")

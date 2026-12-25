@@ -11,7 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from appliances import connector_ops, registry
-from appliances.models import Appliance, ApplianceProposal, CurrentValue
+from appliances.models import Appliance, CurrentValue
 from broker.models import AppInstall, AuditEntry
 
 APP = "smarthq"
@@ -117,13 +117,8 @@ elif PHASE == "admit":  # noqa: F821
     vals = {v.sensor: v.value for v in CurrentValue.objects.filter(appliance=bound)} if bound else {}
     res["bound_values"] = vals
     res["reports_accepted"] = bool(vals.get("online") is not None and vals.get("state"))
-    try:
-        registry.check_values({**{k: v for k, v in vals.items()}, "not_in_contract": 1}, bound)
-        res["unknown_sensor"] = "ACCEPTED (fail)"
-    except ValueError as exc:
-        res["unknown_sensor"] = f"rejected: {str(exc)[:80]}"
-    except Exception as exc:  # noqa: BLE001
-        res["unknown_sensor"] = f"error {type(exc).__name__}"
+    # The undeclared-sensor rejection is proven through the installed stack in hub stage A (admit-sensor),
+    # not by calling the registry here.
     try:
         c = registry.get(bound)
         res["controls"] = sorted(getattr(c, "controls", {}) or {})
@@ -135,7 +130,7 @@ elif PHASE == "admit":  # noqa: F821
     res["values_on_other_machines"] = CurrentValue.objects.filter(appliance__source_app=APP).exclude(
         appliance=bound).count() if bound else None
     res["pass"] = (len(apps) == 1 and len(props) == 2 and res["reports_accepted"]
-                   and res["unknown_sensor"].startswith("rejected") and res["controls"] == []
+                   and res["controls"] == []
                    and not res["execute_hook"] and res["values_on_other_machines"] == 0)
     out(res)
 

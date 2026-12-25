@@ -8,7 +8,11 @@
 #             ref ghcr.io/blackdiamondhub/...@sha256:<D>, which is pulled and checked against its digest
 # CAND_DIR    its release dir: bdh-app.json, the wheel, base.txt (gates/prep_release.sh makes one for D)
 # GATE_WORK   work dir for the hub/supervisor/sdk clones and out/ (default ~/smarthq-gates)
-# SRC         the connector checkout the fake GE imports (default: this repo)
+# SRC         this checkout (patches, the stack copy); the fake GE imports the candidate image's own package
+# KEEP_STACK  1: leave the run's stack up at exit (remove it later with gates/cleanup.sh <RUN_ID>)
+# APP_MODE    0: skip app_mode.sh (app-mode replay on the candidate, after the main stage)
+# HUB_STAGE   0: skip hub_stage.sh (hub-mode stages A-F on the candidate, after app mode)
+# Every resource the run creates carries org.blackdiamondhub.gate-run=<RUN_ID>; only those are removed.
 # SUP_REF     bdh-supervisor ref for the gate-test image (default origin/main)
 # HUB_REF     BlackDiamondHub ref for the stack (default origin/main)
 # SDK_REF     bdh-sdk ref for the stack's e2e apps (default: leave the clone where it is; v0 when cloned)
@@ -33,6 +37,10 @@ TOOLS_IMAGE=${TOOLS_IMAGE:-smarthq-gates-tools:local}
 case "$CANDIDATE" in *@sha256:*) CAND_DIGEST=${CANDIDATE##*@} ;; *) CAND_DIGEST= ;; esac
 SUP_REF=${SUP_REF:-origin/main}
 HUB_REF=${HUB_REF:-origin/main}
+if [ "$MODE" = recorded ] && [ -z "$CAND_DIGEST" ]; then
+    echo "MODE=recorded needs CANDIDATE=<repo>@sha256:<digest> (the catalog's exact bytes), not $CANDIDATE" >&2
+    exit 2
+fi
 if [ "$MODE" = recorded ]; then
     SPEED=${SPEED:-1}; BROKER_STOP_S=${BROKER_STOP_S:-300}; DURATION_S=${DURATION_S:-7500}; EXPIRES_S=${EXPIRES_S:-1500}
 else
@@ -40,10 +48,15 @@ else
 fi
 GE_NET=bdh-gate-ge GE_SUBNET=11.213.79.0/24 GE_IP=11.213.79.10 CTL=http://127.0.0.1:18080
 CA_VOL=bdh-gate-test-ca APP=smarthq APPC=bdh-app-smarthq
+RUN_ID=gate-$(date +%Y%m%d%H%M%S)-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')
+RUN_LABEL=org.blackdiamondhub.gate-run
+export GATE_RUN_ID=$RUN_ID
 run=$m4/gates/out/$(date +%Y%m%d-%H%M%S)-$MODE
 mkdir -p "$run"
 exec > >(tee "$run/gate.log") 2>&1
 t0=$(date +%s)
+echo "$t0" > "$run/t0.txt"
+echo "$MODE" > "$run/mode.txt"
 ts() { echo "[$(TZ=America/Los_Angeles date +%H:%M:%S) +$(( $(date +%s) - t0 ))s] $*"; }
 ctl() { curl -fsS -X "${2:-POST}" "$CTL$1"; echo; }
 stat() { curl -fsS "$CTL/stats" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d$1)"; }
@@ -62,14 +75,31 @@ waitfor() {  # <secs> <what> <cmd...>
 
 ts "== §5.3 gates, mode $MODE (speed x$SPEED, broker stop ${BROKER_STOP_S}s, duration ${DURATION_S}s, token expiry ${EXPIRES_S}s)"
 
-ts "== clean up earlier gate runs (bdh-e2e-*, bdh-app-*, bdh-gateway*, bdh-gate-ge; never other sessions' containers)"
-{ docker ps -aq --filter name='^bdh-e2e-'; docker ps -aq --filter name='^bdh-gate-ge$'; docker ps -aq --filter label=bdh.managed=1; } \
-    | sort -u | xargs -r docker rm -f >/dev/null
-for n in $(docker network ls -q --filter label=bdh.managed=1) ; do docker network rm "$n" >/dev/null 2>&1 || true; done
-docker network rm "$GE_NET" bdh-egress >/dev/null 2>&1 || true
-docker volume ls -q | grep -E '^(bdh-e2e-|bdh-app-)' | xargs -r docker volume rm >/dev/null 2>&1 || true
-docker volume ls -q --filter label=bdh.managed=1 | xargs -r docker volume rm >/dev/null 2>&1 || true
-pkill -f "http.server 8765" 2>/dev/null || true
+ts "== run id $RUN_ID (label $RUN_LABEL on everything this run creates; only that is removed at the end)"
+echo "$RUN_ID" > "$run/run_id.txt"
+# The stack uses fixed names, so a second stack can't coexist. Refuse rather than remove anything we didn't create.
+busy=$( { docker ps -a --format '{{.Names}}' | grep -E '^(bdh-e2e-|bdh-app-|bdh-gateway|bdh-gate-ge$)';
+          docker network ls --format '{{.Name}}' | grep -E "^($GE_NET|bdh-egress)\$";
+          docker volume ls --format '{{.Name}}' | grep -E "^(bdh-e2e-|bdh-app-|$CA_VOL\$)";
+          ss -Hltn | awk '{print $4}' | grep -E ':(8765|18080|8000)$' | sed 's/^/port in use /'; } || true)
+if [ -n "$busy" ]; then
+    ts "REFUSING: these names are in use (another run or session); nothing was removed:"
+    echo "$busy" | sed 's/^/   /'
+    ts "if they are an earlier gate run's, remove that run with gates/cleanup.sh <its run id> (docker inspect -f '{{index .Config.Labels \"$RUN_LABEL\"}}' <name>)"
+    exit 3
+fi
+catalog_pid=$m4/hub/tests/e2e/.work/catalog.pid
+cleanup() {
+    local rc=$?
+    for p in ${sampler:-} ${hsampler:-}; do kill "$p" 2>/dev/null || true; done
+    if [ "${KEEP_STACK:-0}" = 1 ]; then
+        ts "KEEP_STACK=1: leaving run $RUN_ID up; remove it with gates/cleanup.sh $RUN_ID"
+    else
+        bash "$here/cleanup.sh" "$RUN_ID" "$catalog_pid" 2>&1 | sed 's/^/   cleanup: /' || true
+    fi
+    exit $rc
+}
+trap cleanup EXIT
 
 ts "== sources"
 [ -d "$m4/hub/.git" ] || git clone -q https://github.com/blackdiamondhub/BlackDiamondHub "$m4/hub"
@@ -120,14 +150,23 @@ python3 -c "import json; m=json.load(open('$extra/bdh-app.json')); print('manife
 ts "== fake GE (certs, CA volume, network $GE_NET $GE_SUBNET)"
 rm -rf "$run/certs" && mkdir -p "$run/certs"
 docker run --rm -u "$(id -u):$(id -g)" -v "$here:/g:ro" -v "$run/certs:/c" "$TOOLS_IMAGE" python /g/mkcerts.py /c
-docker volume rm "$CA_VOL" >/dev/null 2>&1 || true
-docker volume create "$CA_VOL" >/dev/null
-docker run --rm -v "$CA_VOL:/ca" -v "$run/certs:/c:ro" alpine sh -c 'cp /c/c.pem /ca/c.pem && chmod 644 /ca/c.pem && chmod 755 /ca'
-docker network create --subnet "$GE_SUBNET" "$GE_NET" >/dev/null
-docker run -d --name bdh-gate-ge --network "$GE_NET" --ip "$GE_IP" \
+docker volume create --label "$RUN_LABEL=$RUN_ID" "$CA_VOL" >/dev/null
+docker run --rm --label "$RUN_LABEL=$RUN_ID" -v "$CA_VOL:/ca" -v "$run/certs:/c:ro" alpine sh -c 'cp /c/c.pem /ca/c.pem && chmod 644 /ca/c.pem && chmod 755 /ca'
+docker network create --label "$RUN_LABEL=$RUN_ID" --subnet "$GE_SUBNET" "$GE_NET" >/dev/null
+# The fake GE imports the candidate's own smarthq package (its fakege and replay fixture), copied out of the
+# image under test, never a checkout.
+pkg=$run/pkg
+rm -rf "$pkg" && mkdir -p "$pkg"
+site=$(docker run --rm --network none --label "$RUN_LABEL=$RUN_ID" --entrypoint python "$CANDIDATE" -c \
+    "import os, smarthq; print(os.path.dirname(os.path.dirname(smarthq.__file__)))")
+cid=$(docker create --label "$RUN_LABEL=$RUN_ID" "$CANDIDATE")
+docker cp -q "$cid:$site/smarthq" "$pkg/smarthq"
+docker rm "$cid" >/dev/null
+ts "fake GE package from the candidate: $site/smarthq (replay sha256 $(sha256sum "$pkg/smarthq/tests/fixtures/m0b_replay.json" | cut -c1-16))"
+docker run -d --name bdh-gate-ge --label "$RUN_LABEL=$RUN_ID" --network "$GE_NET" --ip "$GE_IP" \
     --network-alias accounts.brillion.geappliances.com --network-alias api.brillion.geappliances.com \
     --network-alias ws-us-west-2.brillion.geappliances.com --network-alias evil.example \
-    -p 127.0.0.1:18080:8080 -e PYTHONPATH=/w -v "$SRC:/w:ro" -v "$here:/g:ro" -v "$run/certs:/c:ro" \
+    -p 127.0.0.1:18080:8080 -e PYTHONPATH=/w -v "$pkg:/w:ro" -v "$here:/g:ro" -v "$run/certs:/c:ro" \
     "$TOOLS_IMAGE" python /g/fakege_server.py --replay /w/smarthq/tests/fixtures/m0b_replay.json \
     --cert /c/c.pem --key /c/k.pem --speed "$SPEED" >/dev/null
 waitfor 30 "fake GE control" curl -fs "$CTL/stats"
@@ -137,7 +176,7 @@ ts "== stack (hub $hub_sha + $sup_image + candidate), via the hub's run_stack.sh
 python3 "$here/patch_stack.py" "$m4/hub"
 install_start=$(date +%s)
 ( cd "$m4/hub" && BDH_SDK="$m4/sdk" SUPERVISOR_IMAGE="$sup_image" EXTRA_APP_DIR="$extra" \
-    GATE_SUPERVISOR_ENV="-e BDH_GATE_TEST_CA=1" bash tests/e2e/run_stack_gate.sh ) > "$run/stack.log" 2>&1 \
+    GATE_SUPERVISOR_ENV="-e BDH_GATE_TEST_CA=1 -e BDH_GATE_RUN_ID=$RUN_ID" bash tests/e2e/run_stack_gate.sh ) > "$run/stack.log" 2>&1 \
     || { tail -40 "$run/stack.log"; ts "STACK FAILED"; exit 1; }
 grep -E "^(smarthq|e2e_probe) |installed|on port|auto-update on" "$run/stack.log" | sed 's/^/   /'
 started=$(docker inspect -f '{{.State.StartedAt}}' "$APPC")
@@ -169,7 +208,6 @@ ts "== sampler (cgroup memory/pids every 5 s)"
     done
 ) > "$run/samples.csv" &
 sampler=$!
-trap 'kill $sampler 2>/dev/null || true' EXIT
 
 ts "== phase 1: foreign OAuth redirect (GE's callback points at evil.example)"
 ctl "/callback?mode=foreign"
@@ -236,5 +274,17 @@ docker inspect "$APPC" > "$run/app_inspect.json" 2>/dev/null || true
 docker logs bdh-e2e-supervisor > "$run/supervisor.log" 2>&1 || true
 docker logs "$gw" > "$run/gateway.log" 2>&1 || true
 kill $sampler 2>/dev/null || true
+
+if [ "${APP_MODE:-1}" = 1 ]; then
+    ts "== app mode: D's packaged suite from inside the image, hardened, no network"
+    bash "$here/app_mode.sh" "$CANDIDATE" "$run" "$RUN_ID" | sed 's/^/   /' || true
+fi
+if [ "${HUB_STAGE:-1}" = 1 ]; then
+    ts "== hub mode stages A-F on the same stack (about 90 min)"
+    set +e +o pipefail          # each step's result is evidence; a failed step is a FAIL row, not an abort
+    source "$here/hub_stage.sh"
+    set -e -o pipefail
+    docker logs "$APPC" > "$run/hub/app.log" 2>&1 || true   # the main stage's app.log stays as it was
+fi
 python3 "$here/summarize.py" "$run" | tee "$run/summary.txt"
 ts "== log dir $run"
