@@ -24,7 +24,7 @@ SIG = "S" * 40
 GOOD = "123456"
 REDIRECT = "brillion.4e617a766474657344444e562b5935566e51324a://oauth/redirect?code=AUTHCODE77"
 SECRETS = (EMAIL, PASSWORD, "CSRF1", "CSRF2", "CSRF3", "CSRF4", SIG, GOOD, "999999", "AUTHCODE77",
-           "RT-SECRET-1", "AT-SECRET-1", "JSESS-1")
+           "RT-SECRET-1", "AT-SECRET-1", "JSESS-1", "RT-SECRET-2", "AT-SECRET-2")
 
 LOGIN_FORM = ('<form id="frmsignin" action="/oauth2/g_authenticate"><input name="_csrf" value="x">'
               '<input name="signature" value="s"></form>')
@@ -104,7 +104,8 @@ class FakeGE:
         self.terms = False
         self.callback = "ok"   # ok | foreign | no_state | wrong_state | error (the OAuth callback GE sends)
         self.state = None      # the state from the last /oauth2/auth
-        self.refresh = []      # queued replies to refresh-token grants: 200 | 429 | 500 | 400 | 401 | "slow"
+        self.refresh = []      # queued replies to refresh-token grants: 200 | 429 | 500 | 503 | 400 | "400other" | 401 | "slow" | "no_token"
+        self.wss = []          # queued replies to /v1/websocket: 200 | any status
         self.seen = []
         self.bodies = []
         app = web.Application()
@@ -151,9 +152,30 @@ class FakeGE:
                                          '<input name="_csrf" value="x"><div class="error">bad</div></form>',
                                     content_type="text/html")
             raise web.HTTPFound(guard.CHOOSER_PATH if self.mfa else self.redirect())
+        if p == "/oauth2/token" and body.get("grant_type") == "refresh_token":
+            r = self.refresh.pop(0) if self.refresh else 200
+            if r == "slow":
+                await asyncio.sleep(30)
+            if r == 429:
+                return web.Response(status=429, headers={"Retry-After": "7"}, text="slow down")
+            if r == 400:
+                return web.json_response({"error": "invalid_grant"}, status=400)
+            if r == "400other":
+                return web.json_response({"error": "invalid_request"}, status=400)
+            if r in (401, 500, 503):
+                return web.Response(status=r, text="no")
+            if r == "no_token":
+                return web.json_response({"token_type": "Bearer"})
+            return web.json_response({"access_token": "AT-SECRET-2", "refresh_token": "RT-SECRET-2",
+                                      "expires_in": 3600, "token_type": "Bearer"})
         if p == "/oauth2/token":
             return web.json_response({"access_token": "AT-SECRET-1", "refresh_token": "RT-SECRET-1",
                                       "expires_in": 3600, "token_type": "Bearer"})
+        if p == "/v1/websocket":
+            r = self.wss.pop(0) if self.wss else 200
+            if r != 200:
+                return web.Response(status=r, headers={"Retry-After": "9"}, text="no")
+            return web.json_response({"endpoint": "wss://api.brillion.geappliances.com/ws/xyz"})
         if not jar_ok:
             return web.Response(status=403, text="no session")
         if p == guard.CHOOSER_PATH and request.method == "GET":

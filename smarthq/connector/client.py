@@ -12,16 +12,20 @@ A subclass of gehomesdk 2026.12.0's ``GeWebsocketClient`` that:
 - puts every list, snapshot and ERD delta, tagged with its connection id, on one ordered queue.
 """
 import asyncio
+import base64
 import itertools
 import json
 import logging
 import re
 
+import aiohttp
+from gehomesdk.clients import websocket_client as _wsc
 from gehomesdk.clients.async_helpers import CancellableAsyncIterator
+from gehomesdk.clients.async_login_flows import LOGIN_REQUEST_TIMEOUT
+from gehomesdk.clients.const import LOGIN_URL, OAUTH2_CLIENT_ID, OAUTH2_CLIENT_SECRET, OAUTH2_REDIRECT_URI
 from gehomesdk.clients.states import GeClientState
 from gehomesdk.clients.websocket_client import API_HOST, GeWebsocketClient, WebsocketAsyncIterableAdapter
-from gehomesdk.clients.async_login_flows import async_refresh_oauth2_token
-from gehomesdk.exception import GeAuthFailedError, GeRequestError
+from gehomesdk.exception import GeAuthFailedError, GeGeneralServerError, GeRequestError
 from websockets.asyncio.client import connect
 from websockets.exceptions import SecurityError, WebSocketException
 from yarl import URL
@@ -33,8 +37,51 @@ MAC_RE = re.compile(r"[0-9A-F]{12}")
 _conn_ids = itertools.count(1)
 
 
-class Revoked(Exception):
-    """GE refused the refresh token, or something asked for a password sign-in: the hub is signed out."""
+class Revoked(GeAuthFailedError):
+    """GE refused the refresh token (401, or 400 ``invalid_grant``), or something asked for a password
+    sign-in: the hub is signed out. Only this leads to a password sign-in (§1.4, §1.8.3)."""
+
+
+class Transient(GeGeneralServerError):
+    """A refresh or websocket-credential read that failed for any other reason (429, 5xx, another 4xx, the
+    network, a timeout, a reply without a token). Retried with backoff, never treated as a revocation."""
+
+    def __init__(self, msg, retry_after=None):
+        super().__init__(msg)
+        self.retry_after = retry_after
+
+
+def _retry_after(value):
+    try:
+        secs = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(1, min(secs, 21600))
+
+
+async def refresh_grant(session, refresh_token):
+    """One refresh-token grant (gehomesdk's request), classified (§1.4): the token dict, or Revoked, or
+    Transient."""
+    post = {"redirect_uri": OAUTH2_REDIRECT_URI, "client_id": OAUTH2_CLIENT_ID,
+            "client_secret": OAUTH2_CLIENT_SECRET, "grant_type": "refresh_token", "refresh_token": refresh_token}
+    basic = base64.b64encode(f"{OAUTH2_CLIENT_ID}:{OAUTH2_CLIENT_SECRET}".encode("latin1")).decode("ascii")
+    try:
+        async with session.post(f"{LOGIN_URL}/oauth2/token", data=post, headers={"Authorization": "Basic " + basic},
+                                timeout=LOGIN_REQUEST_TIMEOUT) as resp:
+            status, ra = resp.status, resp.headers.get("Retry-After")
+            try:
+                body = await resp.json(content_type=None)
+            except (ValueError, aiohttp.ClientError):
+                body = None
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+        raise Transient("refresh: " + type(exc).__name__) from None
+    if status == 401 or (status == 400 and isinstance(body, dict) and body.get("error") == "invalid_grant"):
+        raise Revoked(f"refresh token refused ({status})")
+    if status != 200:
+        raise Transient(f"refresh failed ({status})", retry_after=_retry_after(ra))
+    if not isinstance(body, dict) or not isinstance(body.get("access_token"), str) or not body["access_token"]:
+        raise Transient("refresh reply without an access token")
+    return body
 
 
 class FrameRefused(Exception):
@@ -104,10 +151,13 @@ def parse(raw, conn):
 
 
 class ReadOnlyClient(GeWebsocketClient):
-    def __init__(self, *, refresh_token, queue, on_token, ws_authority=WS_AUTHORITY, ssl_context=None, **kw):
+    def __init__(self, *, refresh_token, queue, on_token, ws_authority=WS_AUTHORITY, ssl_context=None,
+                 refresh_gate=None, **kw):
         super().__init__("", "", "US", refresh_token=refresh_token, ssl_context=ssl_context,
                          proactive_token_refresh=True, max_retries=None, **kw)
         self.queue, self.on_token = queue, on_token
+        self.refresh_gate = refresh_gate    # async () -> None: waits while a rotated token isn't saved yet
+        self.retry_after = None
         self.ws_authority = ws_authority
         self.known_macs = set()
         self.conn = None
@@ -124,11 +174,36 @@ class ReadOnlyClient(GeWebsocketClient):
         await self._set_state(GeClientState.AUTHORIZING_OAUTH)
         if not self._session or not self._refresh_token:
             raise Revoked("no refresh token")
+        if self.refresh_gate is not None:
+            # One rotated token awaiting its vault write at a time: no new rotation until it is saved.
+            await self.refresh_gate()
         try:
-            token = await async_refresh_oauth2_token(self._session, self._refresh_token)
-        except GeAuthFailedError as exc:
-            raise Revoked("refresh token refused") from exc
+            token = await refresh_grant(self._session, self._refresh_token)
+        except Transient as exc:
+            self.retry_after = exc.retry_after
+            raise
         await self._store_oauth_token(token)
+
+    async def _async_get_wss_credentials(self):
+        """gehomesdk's read, but a failure here is never a revocation: the refresh token was just accepted."""
+        await self._set_state(GeClientState.AUTHORIZING_CLIENT)
+        if not self._session or not self._access_token:
+            raise Transient("no access token")
+        try:
+            async with self._session.get(f"{_wsc.API_URL}/v1/websocket",
+                                         headers={"Authorization": "Bearer " + self._access_token},
+                                         timeout=_wsc.WSS_CREDENTIALS_TIMEOUT) as resp:
+                if resp.status != 200:
+                    self.retry_after = _retry_after(resp.headers.get("Retry-After"))
+                    raise Transient(f"websocket credentials ({resp.status})", retry_after=self.retry_after)
+                return await resp.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
+            raise Transient("websocket credentials: " + type(exc).__name__) from None
+
+    def _get_retry_delay(self):
+        delay = super()._get_retry_delay()
+        ra, self.retry_after = self.retry_after, None
+        return float(max(delay, ra or 0))
 
     # -- a rotated refresh token goes to the vault at once ------------------------------------------
     async def _store_oauth_token(self, oauth_token, *, require_refresh_token=False):

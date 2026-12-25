@@ -55,6 +55,7 @@ HOLD_TOO_MANY_S = 900
 HOLD_LOCKED_S = 3600
 BUSY_DEFAULT_S, BUSY_MAX_S = 300, 21600
 BACKOFF_S = (900, 1800, 3600, 21600)
+ROTATE_RETRY_S = 5         # first retry of an unsaved rotated token (doubling to 5 min)
 SAVE_S = 600               # save_until: 10 min after the code was taken
 FINISH_POLL_S = 30         # the token exchange retries once within 30 s of the callback
 EXCHANGE_TIMEOUT_S = 10
@@ -172,6 +173,10 @@ class Account:
         self.unavailable = False
         self.last_expiry_signin = None      # §1.7.2: one fresh attempt per 10 min after an expired tap
         self.tasks = set()
+        self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
+        self.saved = asyncio.Event()        # set when nothing is unsaved: the refresh gate
+        self.saved.set()
+        self.retry_task = None
 
     # -- persisted account fields ----------------------------------------------------------------------
     @property
@@ -309,6 +314,7 @@ class Account:
     async def _drop_everything(self):
         self.cred_gen += 1
         self.token = None
+        self._clear_unsaved()
         self._drop_challenges()
         await self._drop_attempt()
         if self.finish_task is not None and not self.finish_task.done():
@@ -364,6 +370,7 @@ class Account:
         """GE refused the refresh token (§1.8.3): one gated password sign-in, never a code."""
         async with self.lock:
             self.token = None
+            self._clear_unsaved()
             self._set(dead_rev=self.acct.get("rev") or 0)
             if self.on_signed_out is not None:
                 await self.on_signed_out()
@@ -374,6 +381,18 @@ class Account:
                 return
             await self._auto_signin(reason="signed_out")
 
+    async def refresh_gate(self):
+        """The client awaits this before every refresh-token grant (proactive or on reconnect): while a
+        rotated token is waiting for its vault write, no further rotation may start (§1.4)."""
+        await self.saved.wait()
+
+    def _clear_unsaved(self):
+        self.unsaved = None
+        self.saved.set()
+        t, self.retry_task = self.retry_task, None
+        if t is not None and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+
     async def rotated(self, refresh_token):
         """A rotated refresh token from the client: fenced write at rev + 1 (§1.4)."""
         async with self.lock:
@@ -381,22 +400,41 @@ class Account:
                 return
             self.token = refresh_token
             res = await self._write_token(refresh_token, self.acct.get("cred_rev") or "")
+            if res == "failed":
+                log.info("rotated token not saved yet; retrying in the background")
+                self.unsaved = refresh_token
+                self.saved.clear()
+                if self.retry_task is None or self.retry_task.done():
+                    self.retry_task = self._spawn(self._retry_rotation())
+            else:
+                self._clear_unsaved()
         if res == "cred_changed":
             await self.poll()
-        elif res == "failed":
-            log.info("rotated token not saved yet; retrying in the background")
-            self._spawn(self._retry_rotation(refresh_token))
 
-    async def _retry_rotation(self, refresh_token, delay=5):
-        while True:
-            await asyncio.sleep(delay)
-            async with self.lock:
-                if self.token != refresh_token:
-                    return
-                res = await self._write_token(refresh_token, self.acct.get("cred_rev") or "")
-            if res != "failed":
-                return
-            delay = min(delay * 2, 300)
+    async def _retry_rotation(self):
+        """The one background writer for the unsaved rotated token. The refresh gate stays shut until it
+        is written, or until it no longer matters (signed out, credentials changed)."""
+        delay = ROTATE_RETRY_S
+        res = None
+        try:
+            while True:
+                await asyncio.sleep(delay)
+                async with self.lock:
+                    tok = self.unsaved
+                    if tok is None or self.token != tok:
+                        return
+                    res = await self._write_token(tok, self.acct.get("cred_rev") or "")
+                    if res != "failed":
+                        return
+                delay = min(delay * 2, 300)
+        finally:
+            if self.retry_task is asyncio.current_task():
+                self.retry_task = None
+            if self.unsaved is None or res != "failed":
+                self.unsaved = None
+                self.saved.set()
+            if res == "cred_changed":
+                self._spawn(self.poll())
 
     async def _write_token(self, token, cred_rev, attempts=3):
         rev = (self.acct.get("rev") or 0) + 1

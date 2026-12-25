@@ -157,9 +157,10 @@ class Worker:
         while not self.stopping and self.client_task is me:
             session, _ = guard.make_session(log=collections.deque(maxlen=50), **self.session_kw)
             client = self.client_cls(refresh_token=token, queue=self.queue, on_token=self.account.rotated,
-                                     ws_authority=self.ws_authority, ssl_context=self.session_kw.get("ssl_context"))
+                                     ws_authority=self.ws_authority, ssl_context=self.session_kw.get("ssl_context"),
+                                     refresh_gate=self.account.refresh_gate)
             self.client = client
-            revoked = False
+            revoked, wait = False, 0
             try:
                 await client.async_get_credentials(session)
                 step = 0
@@ -171,8 +172,9 @@ class Worker:
                 await session.close()
                 raise
             except Exception as exc:
-                from gehomesdk.exception import GeAuthFailedError
-                revoked = isinstance(exc, GeAuthFailedError)
+                # Only GE's refusal of the refresh token (Revoked) signs out; 429, 5xx, other 4xx, the
+                # network and timeouts are transient and back off (§1.4).
+                wait = getattr(exc, "retry_after", None) or 0
                 log.info("websocket client stopped: %s", type(exc).__name__)
             finally:
                 if not session.closed:
@@ -185,7 +187,7 @@ class Worker:
                 self.client, self.client_task = None, None
                 await self.account.revoked()
                 return
-            await asyncio.sleep(CLIENT_BACKOFF_S[min(step, len(CLIENT_BACKOFF_S) - 1)])
+            await asyncio.sleep(max(CLIENT_BACKOFF_S[min(step, len(CLIENT_BACKOFF_S) - 1)], wait))
             step += 1
             token = self.account.token or token
 
