@@ -766,6 +766,28 @@ class FinishTests(Base):
         self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
         self.assertEqual(self.ge_requests(), n)
 
+    async def test_a_restart_after_a_first_sign_in_give_up_pushes_nothing_more(self):
+        # Review r5 item 2: the give-up settles the marker with its signed_out outcome in one commit, so a
+        # restart with the write still uncommitted neither reconciles nor pushes again.
+        a = await self.first_lost(give_up_s=0.2)
+        for _ in range(100):
+            if not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertIsNone(self.store.data["pending"])
+        occ = a.acct.get("occurrence_id")
+        await a.close()
+        n = self.ge_requests()
+        b = self.account()
+        await b.start()
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.mfa_reason, st.last_error), ("needs_mfa", "signed_out", ""))
+        self.assertTrue(st.challenge)
+        self.assertEqual(b.acct.get("occurrence_id"), occ, "the same occurrence")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertEqual(self.ge_requests(), n)
+
     async def test_a_restart_in_first_sign_in_save_lost_signs_out_once(self):
         a = await self.first_lost()
         await a.close()

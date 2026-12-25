@@ -596,7 +596,14 @@ class Account:
         self.session_access = None
         self._drop_challenges()
         occ = _rand.token_hex(8)
-        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ, lost_rev=None)
+
+        def mut(d):
+            # The outcome and a first sign-in's pending marker settle in one commit (review r5 item 2): a
+            # restart finds signed_out already pushed and no marker to reconcile, so it never pushes again.
+            d["account"].update(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ,
+                                lost_rev=None)
+            d["pending"] = None
+        self.store.commit(mut)
         if self.notify is not None:
             self.notify("signed_out", occ, self.cred_mac[:12], None)
 
