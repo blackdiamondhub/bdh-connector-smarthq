@@ -243,14 +243,15 @@ class Account:
             return None
         return self.acct.get("epoch") or None
 
-    def _enter(self, state, *, reason="", by_tap=False, last_error="", retry_at=None):
+    def _enter(self, state, *, reason="", by_tap=False, last_error="", retry_at=None, extra=None):
         """Enter a state. A state entered without a tap is a new occurrence and pushes once (§1.3, §4.1.3);
         one an admin's tap caused keeps the current occurrence and sends nothing."""
         cur = self.acct
         new_occ = not by_tap and (cur.get("state") != state or cur.get("mfa_reason", "") != reason)
         occ = _rand.token_hex(8) if new_occ else cur.get("occurrence_id") or _rand.token_hex(8)
         push = new_occ and (state in PUSHED or (state == "needs_mfa" and reason == "signed_out"))
-        self._set(state=state, mfa_reason=reason, last_error=last_error, retry_at=retry_at, occurrence_id=occ)
+        self._set(state=state, mfa_reason=reason, last_error=last_error, retry_at=retry_at, occurrence_id=occ,
+                  **(extra or {}))   # ``extra``: more account fields in the same write (review r6 item 1)
         if push and self.notify is not None:
             key_reason = "signed_out" if state == "needs_mfa" else state
             self.notify(key_reason, occ, self.cred_mac[:12], retry_at)
@@ -507,8 +508,7 @@ class Account:
         if token and isinstance(lost_rev, int) and (rec.rev or 0) > lost_rev:
             log.info("the token was saved before the restart: laundry alerts resume")
             self.token = token
-            self._set(rev=rec.rev, lost_rev=None)
-            self._enter("ok")
+            self._enter("ok", extra={"rev": rec.rev, "lost_rev": None})   # one write (review r6 item 1)
             if self.on_token is not None:
                 await self.on_token(token)
             return
@@ -613,11 +613,12 @@ class Account:
             if not self.expired_out or self.token is None or self.unsaved is not None:
                 return
             self.expired_out, self.expired_since = False, None
-            self._set(lost_rev=None)
             if self.state() == "needs_mfa" and self.acct.get("mfa_reason") == "signed_out":
-                self._enter("ok")
+                self._enter("ok", extra={"lost_rev": None})   # one write (review r6 item 1)
                 if self.on_token is not None:
                     await self.on_token(self.token)
+            else:
+                self._set(lost_rev=None)
 
     def unsaved_error(self):
         """The signed-in card's note while a token is unsaved (ux.md v5.10, review r3 item 1): ``save_pending``

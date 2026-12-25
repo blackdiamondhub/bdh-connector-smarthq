@@ -456,6 +456,50 @@ class GateTests(RefreshBase):
         self.assertEqual(self.ge_requests(), n)
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw)
 
+    async def test_rotation_recovery_has_no_durable_half_state(self):
+        # Review r6 item 1, both recovery paths: live (_resume_saved) and after a restart (_reconcile_lost).
+        # Each clears lost_rev and sets ok in one write, so a restart at any write resumes ok.
+        a, _ = await self.lost()
+        docs = self.capture_writes()
+        self.vault.fail_writes = 0
+        for _ in range(100):
+            if a.state() == "ok" and not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("ok", ""))
+        await a.close()
+        await self.check_docs(docs)
+
+    async def test_restart_reconcile_has_no_durable_half_state(self):
+        a, _ = await self.lost()
+
+        async def not_yet():
+            return None
+        a._resume_saved = not_yet
+        self.vault.fail_writes = 0
+        for _ in range(100):
+            if (a.acct.get("rev") or 0) > a.acct.get("lost_rev"):
+                break
+            await asyncio.sleep(0.02)
+        await a.close()
+        docs = self.capture_writes()
+        b = self.account()
+        await b.start()                                  # _reconcile_lost resumes on the saved token
+        self.assertEqual(b.state(), "ok")
+        await b.close()
+        await self.check_docs(docs)
+
+    async def check_docs(self, docs):
+        self.assertTrue(docs)
+        for doc in docs:
+            acct = doc["account"]
+            self.assertFalse(acct.get("last_error") == si.SAVE_LOST_ERROR and acct.get("lost_rev") is None,
+                             "save_lost on disk without its lost_rev")
+            b, pushed = await self.restart_from(doc)
+            self.assertEqual(b.state(), "ok", "a restart at this write resumes ok")
+            self.assertEqual(pushed, [], "and pushes nothing")
+            await b.close()
+
     async def test_a_restart_in_save_lost_with_a_failed_vault_read_stays_save_lost(self):
         a, _ = await self.lost()
         await a.close()

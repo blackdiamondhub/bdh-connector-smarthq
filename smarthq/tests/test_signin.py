@@ -2,6 +2,7 @@
 challenges, the fenced token save and restart reconcile. No test talks to the real GE."""
 import asyncio
 import concurrent.futures
+import copy
 import json
 import logging
 import os
@@ -63,6 +64,32 @@ class Base(unittest.IsolatedAsyncioTestCase):
                        notify=lambda *args: self.pushes.append(args))
         self.accounts = getattr(self, "accounts", []) + [a]
         return a
+
+    def capture_writes(self):
+        """Every durable write from now on, as written (each is a point a restart can land on)."""
+        docs, orig = [], self.store._write
+
+        def w(data):
+            docs.append(copy.deepcopy(data))
+            orig(data)
+        self.store._write = w
+        self.addCleanup(lambda: setattr(self.store, "_write", orig))
+        return docs
+
+    async def restart_from(self, doc):
+        """A restart that finds exactly ``doc`` on disk: a new Account on a store holding it. Returns the
+        account and the pushes it caused."""
+        path = os.path.join(self.tmp, f"restart{len(getattr(self, 'accounts', []))}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        saved, n = self.store, len(self.pushes)
+        self.store = Store(path)
+        try:
+            b = self.account()
+            await b.start()
+        finally:
+            self.store = saved
+        return b, [p[0] for p in self.pushes[n:]]
 
     def ge_requests(self):
         return len(self.fake.seen)
@@ -787,6 +814,27 @@ class FinishTests(Base):
         self.assertEqual(b.acct.get("occurrence_id"), occ, "the same occurrence")
         self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
         self.assertEqual(self.ge_requests(), n)
+
+    async def test_first_sign_in_recovery_has_no_durable_half_state(self):
+        # Review r6 item 1: recovery clears lost_rev and sets ok in one write, so a restart at any of its
+        # writes resumes ok, never signs out.
+        a = await self.first_lost()
+        docs = self.capture_writes()
+        self.vault.fail_writes = 0
+        for _ in range(100):
+            if a.state() == "ok" and not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("ok", ""))
+        self.assertTrue(docs)
+        for doc in docs:
+            acct = doc["account"]
+            self.assertFalse(acct.get("last_error") == si.SAVE_LOST_ERROR and acct.get("lost_rev") is None,
+                             "save_lost on disk without its lost_rev")
+            b, pushed = await self.restart_from(doc)
+            self.assertEqual(b.state(), "ok", "a restart at this write resumes ok")
+            self.assertEqual(pushed, [], "and pushes nothing")
+            await b.close()
 
     async def test_a_restart_in_first_sign_in_save_lost_signs_out_once(self):
         a = await self.first_lost()
