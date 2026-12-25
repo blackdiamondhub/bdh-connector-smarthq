@@ -152,12 +152,13 @@ def parse(raw, conn):
 
 class ReadOnlyClient(GeWebsocketClient):
     def __init__(self, *, refresh_token, queue, on_token, ws_authority=WS_AUTHORITY, ssl_context=None,
-                 refresh_gate=None, **kw):
+                 refresh_gate=None, account="", **kw):
         super().__init__("", "", "US", refresh_token=refresh_token, ssl_context=ssl_context,
                          proactive_token_refresh=True, max_retries=None, **kw)
         self.queue, self.on_token = queue, on_token
         self.refresh_gate = refresh_gate    # async () -> None: waits while a rotated token isn't saved yet
         self.retry_after = None
+        self.account = account              # the cred_mac whose token this client holds (inventory fence)
         self.ws_authority = ws_authority
         self.known_macs = set()
         self.conn = None
@@ -272,7 +273,7 @@ class ReadOnlyClient(GeWebsocketClient):
                 async with NoRedirectConnect(self.endpoint, ssl=ssl_context) as ws:
                     self._socket = ws
                     self.conn = next(_conn_ids)
-                    self.queue.put_nowait(("conn", self.conn))
+                    self.queue.put_nowait(("conn", self.conn, self.account))
                     self._setup_futures()
                     await self._subscribe_all()
                     await self._set_connected()

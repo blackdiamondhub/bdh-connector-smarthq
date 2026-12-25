@@ -1,0 +1,131 @@
+"""The worker's wiring (plan v16.4 §1.4, §2): machine inventory is fenced to the account whose machine list
+produced it (review item 6)."""
+import asyncio
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+from bdh_sdk import appliances as real_ap
+from smarthq.connector.store import Store
+from smarthq.connector.worker import Worker
+from smarthq.tests import fakege as fg
+from smarthq.tests.test_engine import item, snap
+
+MAC_A, MAC_B = "D828C9000001", "D828C9000002"
+SER_A, SER_B = "SA000001N", "SB000002N"
+ACCT_A, ACCT_B = "a" * 64, "b" * 64
+
+
+class FakeAp:
+    """The hub's appliance RPCs, recorded."""
+
+    MAX_TITLE = 60
+    Signal = real_ap.Signal
+    LAUNDRY_FAULT, CHECK = real_ap.LAUNDRY_FAULT, real_ap.CHECK
+
+    def __init__(self):
+        self.refs = []
+        self.registered, self.reports, self.signals = [], [], []
+
+    def mine(self):
+        return list(self.refs)
+
+    def register(self, serial, type_, name, identity, ext):
+        self.registered.append((serial, name))
+        return SimpleNamespace(status="ok")
+
+    def report(self, key, reading, source=None):
+        self.reports.append(key)
+
+    def signal(self, key, sig):
+        self.signals.append(key)
+
+    def bind(self, *serials):
+        self.refs = [SimpleNamespace(local_id=s, key="k-" + s, binding_gen=1) for s in serials]
+
+
+class WorkerBase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.store = Store(os.path.join(self.tmp, "smarthq.json"))
+        self.ap = FakeAp()
+        self.w = Worker(store=self.store, vault=fg.FakeVault(), appliances=self.ap)
+        self.w.loop = asyncio.get_running_loop()
+        self.w.queue = asyncio.Queue()
+
+    async def asyncTearDown(self):
+        self.w.io.shutdown(wait=False)
+
+    async def listed(self, conn, account, mac, serial, nickname=""):
+        await self.w.handle(("conn", conn, account))
+        await self.w.handle(("list", conn, [item(mac, nickname)]))
+        await self.w.handle(("snapshot", conn, mac, snap(serial=serial)))
+
+
+class InventoryFenceTests(WorkerBase):
+    async def test_account_a_to_b(self):
+        self.w.account.cred_mac = ACCT_A
+        self.ap.bind(SER_A, SER_B)
+        await self.w._refresh_bindings()
+        await self.listed(1, ACCT_A, MAC_A, SER_A, "Left")
+        self.assertEqual(self.w._account_machines(), [SER_A])
+        await self.w._register_all()
+        self.assertEqual([s for s, _ in self.ap.registered], [SER_A])
+
+        # A Settings save to account B; B's token is in, but its machine list hasn't arrived.
+        self.w.account.cred_mac = ACCT_B
+        self.assertEqual(self.w._account_machines(), [], "A's machines never go out under B's revision")
+        self.ap.registered.clear()
+        self.ap.reports.clear()
+        await self.w._register_all()
+        await self.w._rereport()
+        await self.w._report(SER_A)
+        self.assertEqual((self.ap.registered, self.ap.reports), ([], []))
+
+        # B's connection opens: A's inventory goes; a late list from A's connection is ignored.
+        await self.w.handle(("conn", 2, ACCT_B))
+        self.assertEqual(self.w.engine.machines, {})
+        self.assertEqual(self.store.data["nicknames"], {})
+        await self.w.handle(("list", 1, [item(MAC_A, "Left")]))
+        self.assertEqual(self.w.engine.machines, {})
+
+        await self.w.handle(("list", 2, [item(MAC_B, "Right")]))
+        await self.w.handle(("snapshot", 2, MAC_B, snap(serial=SER_B)))
+        self.assertEqual(self.w._account_machines(), [SER_B])
+        self.assertEqual(self.store.data["inventory_account"], ACCT_B)
+        await self.w._register_all()
+        self.assertEqual([s for s, _ in self.ap.registered], [SER_B])
+
+    async def test_a_list_from_a_previous_accounts_connection_is_ignored(self):
+        self.w.account.cred_mac = ACCT_B
+        await self.w.handle(("conn", 1, ACCT_A))      # A's client was still connected when B was saved
+        await self.w.handle(("list", 1, [item(MAC_A, "Left")]))
+        self.assertEqual(self.w.engine.machines, {})
+        self.assertEqual(self.w._account_machines(), [])
+
+    async def test_same_account_reconnect_keeps_its_inventory(self):
+        self.w.account.cred_mac = ACCT_A
+        self.ap.bind(SER_A)
+        await self.w._refresh_bindings()
+        await self.listed(1, ACCT_A, MAC_A, SER_A, "Left")
+        names = dict(self.store.data["nicknames"])
+        await self.w.handle(("gap", 1))
+        await self.w.handle(("conn", 2, ACCT_A))
+        self.assertIn(MAC_A, self.w.engine.machines)
+        self.assertEqual(self.w._account_machines(), [SER_A])
+        self.assertEqual(self.store.data["nicknames"], names)
+        self.assertEqual(self.store.data["inventory_account"], ACCT_A)
+        await self.w._register_all()
+        self.assertEqual([s for s, _ in self.ap.registered], [SER_A])
+
+    async def test_restart_with_other_credentials_drops_stored_names(self):
+        self.store.commit(lambda d: (d.__setitem__("inventory_account", ACCT_A),
+                                     d.__setitem__("nicknames", {SER_A: "Left"})))
+        w = Worker(store=self.store, vault=fg.FakeVault(), appliances=self.ap)
+        w.loop, w.queue = asyncio.get_running_loop(), asyncio.Queue()
+        w.account.cred_mac = ACCT_B
+        await w.handle(("conn", 1, ACCT_B))
+        self.assertEqual(self.store.data["nicknames"], {})
+        self.assertIsNone(self.store.data["inventory_account"])
+        w.io.shutdown(wait=False)

@@ -31,6 +31,7 @@ def _empty():
         "pending": None,                     # {name, rev, cred_rev, fp, occurrence_id, save_until}
         "removed": [],                       # serials missing from two consecutive vendor lists
         "nicknames": {},                     # serial -> last vendor nickname (registration names)
+        "inventory_account": None,           # cred_mac whose machine list the nicknames came from
     }
 
 

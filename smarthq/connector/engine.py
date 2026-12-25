@@ -132,6 +132,13 @@ class Engine:
 
     # -- the connection ----------------------------------------------------------------------------
 
+    def forget_inventory(self):
+        """Another account's machines: drop them all (their runs, faults and snapshots) before this
+        account's first machine list is taken (§1.4: inventory is fenced to the account that listed it)."""
+        for serial in list(self.candidates):
+            self._clear(serial, "account changed")
+        self.machines.clear()
+
     def connected(self, conn):
         out = self.gap()
         self.conn, self.last_frame = conn, self.clock()

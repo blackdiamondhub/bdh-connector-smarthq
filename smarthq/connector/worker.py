@@ -63,6 +63,8 @@ class Worker:
         self.client_task = None
         self.refs = None           # the last mine(): [ApplianceRef] or None
         self.signals = {}          # serial -> active fault code
+        self.conn_account = None   # the cred_mac of the current websocket connection
+        self.inv_account = self.store.data.get("inventory_account")  # whose machine list engine.machines is
         self.tasks = []
         self.ready = threading.Event()
         self.stopping = False
@@ -158,7 +160,7 @@ class Worker:
             session, _ = guard.make_session(log=collections.deque(maxlen=50), **self.session_kw)
             client = self.client_cls(refresh_token=token, queue=self.queue, on_token=self.account.rotated,
                                      ws_authority=self.ws_authority, ssl_context=self.session_kw.get("ssl_context"),
-                                     refresh_gate=self.account.refresh_gate)
+                                     refresh_gate=self.account.refresh_gate, account=self.account.cred_mac)
             self.client = client
             revoked, wait = False, 0
             try:
@@ -206,14 +208,24 @@ class Worker:
         kind, e = entry[0], self.engine
         if kind == "conn":
             out = e.connected(entry[1])
+            self.conn_account = entry[2] if len(entry) > 2 else None
+            if self.conn_account != self.inv_account and (e.machines or self.inv_account is not None):
+                self._forget_inventory()
         elif kind == "gap":
             out = e.gap() if entry[1] == e.conn else []
         elif kind == "frame":
             e.frame(entry[1])
             out = []
         elif kind == "list":
-            out = e.on_list(entry[1], entry[2])
-            self._remember_nicknames()
+            if entry[1] != e.conn or self.conn_account != self.account.cred_mac:
+                out = []           # a list from an old connection or another account's token
+            else:
+                if self.inv_account != self.conn_account:
+                    self._forget_inventory()
+                    self.inv_account = self.conn_account
+                    self.store.commit(lambda dd: dd.__setitem__("inventory_account", self.inv_account))
+                out = e.on_list(entry[1], entry[2])
+                self._remember_nicknames()
         elif kind == "snapshot":
             out = e.on_snapshot(entry[1], entry[2], entry[3])
         elif kind == "delta":
@@ -276,7 +288,21 @@ class Worker:
                 await self._io(self.outbox.drop_serial, serial, "rebound or disconnected")
         await self.act(self.engine.set_bindings(gens))
 
+    def _inventory_current(self):
+        """engine.machines came from the signed-in account's own machine list (review item 6)."""
+        return bool(self.account.cred_mac) and self.inv_account == self.account.cred_mac
+
+    def _forget_inventory(self):
+        self.engine.forget_inventory()
+        self.signals.clear()
+        self.inv_account = None
+        if hasattr(self, "_registered"):
+            del self._registered
+        self.store.commit(lambda dd: (dd.__setitem__("nicknames", {}), dd.__setitem__("inventory_account", None)))
+
     async def _report(self, serial):
+        if not self._inventory_current():
+            return
         key = self._key(serial)
         if key is None:
             return  # Listen is off for this machine: nothing leaves (§0.5.3)
@@ -291,6 +317,8 @@ class Worker:
                 await self._report(m.serial)
 
     async def _signal(self, serial, code):
+        if not self._inventory_current():
+            return
         key = self._key(serial)
         if key is None:
             self.signals.pop(serial, None)
@@ -318,6 +346,8 @@ class Worker:
         return out
 
     async def _register_all(self):
+        if not self._inventory_current():
+            return
         names = self._names()
         for m in list(self.engine.machines.values()):
             if not m.serial or not m.kind or m.serial in self.engine.removed:
@@ -341,7 +371,7 @@ class Worker:
 
     async def _tick(self):
         await self.act(self.engine.tick())
-        if self.engine.machines and not hasattr(self, "_registered"):
+        if self.engine.machines and not hasattr(self, "_registered") and self._inventory_current():
             self._registered = True
             await self._register_all()
 
@@ -350,6 +380,8 @@ class Worker:
 
     # -- for the account and the outbox ----------------------------------------------------------------
     def _account_machines(self):
+        if not self._inventory_current():
+            return []          # never stamp another account's inventory with this account's revision
         return sorted(m.serial for m in self.engine.machines.values()
                       if m.serial and m.kind and m.serial not in self.engine.removed)
 
