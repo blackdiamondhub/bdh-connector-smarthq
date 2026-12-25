@@ -6,15 +6,19 @@ Sign-in limits and holds live here too, and each debit is committed before the r
 
 Never holds a password, a code or a refresh token: those stay in the hub vault.
 """
+import contextlib
 import copy
 import json
 import os
 import secrets
+import tempfile
 import threading
+import time
 from pathlib import Path
 
 SCHEMA = 1
 SENT_KEEP = 200
+STALE_TMP_S = 3600          # a temporary file this old is a crashed write's leftover
 
 
 def _empty():
@@ -50,6 +54,23 @@ class Store:
                 self.data = loaded
         except (OSError, ValueError):
             pass
+        self._sweep()
+
+    def _sweep(self):
+        """Remove temporary files a crash left behind (the old fixed name, or our own once an hour old)."""
+        parent, name = self.path.parent, self.path.name
+        try:
+            entries = list(parent.iterdir())
+        except OSError:
+            return
+        now = time.time()
+        for p in entries:
+            mine = p.name.startswith(f".{name}.") and p.name.endswith(".tmp")
+            if p.name != f"{name}.tmp" and not mine:
+                continue
+            with contextlib.suppress(OSError):
+                if p.name == f"{name}.tmp" or now - p.stat().st_mtime > STALE_TMP_S:
+                    p.unlink()
 
     def snapshot(self):
         with self.lock:
@@ -65,15 +86,24 @@ class Store:
             return out
 
     def _write(self, data):
+        """Write to a temporary file of this write's own (``mkstemp``, mode 0600, same directory), fsync it,
+        rename it over the document, then fsync the directory. Two writers never share a temporary name, so
+        neither can rename the other's file away; the document is always one whole write."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)
         try:
-            os.write(fd, json.dumps(data, separators=(",", ":"), sort_keys=True).encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, self.path)
+            try:
+                view = memoryview(json.dumps(data, separators=(",", ":"), sort_keys=True).encode())
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
         try:
             dfd = os.open(self.path.parent, os.O_RDONLY)
             try:
