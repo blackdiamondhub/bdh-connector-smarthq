@@ -7,6 +7,7 @@ no commands, so the runtime answers "this connector takes no commands" for any.
 
 Imports here are the standard library and ``bdh_sdk`` only; the worker is imported when a hook runs.
 """
+import threading
 import time
 
 from bdh_sdk import appliances as ap
@@ -46,8 +47,33 @@ def accept(challenge, user, cred_rev, deadline_ms, action="accept", code=None):
         return ap.AccountResult("stale")
     w = _worker()
     mono_deadline = now_mono + left
+    tap = Tap()
     try:
-        return w.call(w.account.accept(challenge, cred_rev, mono_deadline, action, code), left + GRACE_S)
+        return w.call(w.account.accept(challenge, cred_rev, mono_deadline, action, code, tap=tap), left + GRACE_S)
     except TimeoutError:
-        # The tap may already have reached GE: never report it as not sent.
-        return ap.AccountResult("no_answer")
+        # Lead ruling Q3 i: a tap whose request may have left is no_answer (the connector records it and
+        # spends its debits; nothing is retried). Only a tap that sent nothing is "error", and it never will.
+        return ap.AccountResult("no_answer" if tap.abandon() else "error")
+
+
+class Tap:
+    """Whether a tap's GE request has left, shared by the hook's thread and the worker's loop. The worker
+    calls :meth:`dispatch` right before each request; the hook calls :meth:`abandon` when it gives up."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.dispatched = self.abandoned = False
+
+    def dispatch(self):
+        """True (now dispatched), or False when the hook has already answered: send nothing."""
+        with self._lock:
+            if self.abandoned:
+                return False
+            self.dispatched = True
+            return True
+
+    def abandon(self):
+        """Stop any further request; True when one may already have left."""
+        with self._lock:
+            self.abandoned = True
+            return self.dispatched

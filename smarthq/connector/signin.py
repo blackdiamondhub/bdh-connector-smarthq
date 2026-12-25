@@ -69,6 +69,10 @@ class Unavailable(Exception):
     """The hub can't fence token writes (an older hub): the connector stops before any GE request."""
 
 
+class TapAbandoned(Exception):
+    """The hook already answered this tap (it timed out) before its next GE request left."""
+
+
 class CredsChanging(Exception):
     """The Settings save moved under three consecutive reads; try again at the next poll."""
 
@@ -199,6 +203,8 @@ class Account:
         self.saved = asyncio.Event()        # set when nothing is unsaved
         self.saved.set()
         self.retry_task = None
+        self.tapping = False                # a tap holds the lock: reads issue no challenge (review round 2, 3)
+        self.tap = None                     # the hook's dispatch tracker for that tap (lead ruling Q3 i)
 
     # -- persisted account fields ----------------------------------------------------------------------
     @property
@@ -728,6 +734,10 @@ class Account:
             # A save the 60 s poll hasn't seen yet: no challenge until it has.
             self._spawn(self.poll())
             return ap.AccountState("starting", email=email)
+        if self.tapping:
+            # A tap is waiting on GE (review round 2, item 3): the step has moved but the card's state hasn't
+            # yet, so no challenge is issued; the card reads "Checking the sign-in…" until the tap ends.
+            return ap.AccountState("starting", email=email)
         if self.state() == "mfa_locked" and not self._hold("locked"):
             # The hold is over: back to Send code, and nothing signs in by itself (UX change 4).
             self._enter("needs_mfa", reason=acct.get("mfa_reason") or "first", by_tap=True)
@@ -784,7 +794,7 @@ class Account:
         return ap.AccountState(state, **kw)
 
     # -- the account_accept hook -------------------------------------------------------------------------
-    async def accept(self, challenge, cred_rev, mono_deadline, action, code=None):
+    async def accept(self, challenge, cred_rev, mono_deadline, action, code=None, tap=None):
         if self.unavailable:
             return ap.AccountResult("stale")
         if self.mono() >= mono_deadline:
@@ -806,13 +816,53 @@ class Account:
                 if c is not None and c["expires"] <= self.mono() and action == "accept":
                     self._fresh_form_after_expiry()
                 return ap.AccountResult("stale")
+            # The card the challenge was drawn for must still be the one on screen (review round 2, item 3):
+            # the same attempt and, for Send code / Sign in, the same stage. Checked before anything is spent.
+            if c["attempt"] != (self.attempt.id if self.attempt else None) or (
+                    action != "accept" and c["stage"] != self._mfa_stage()):
+                return ap.AccountResult("stale")
             # Consume: every challenge of this step is spent by this one tap.
             self._drop_challenges()
-            if action == "accept":
-                return await self._accept(c, mono_deadline)
-            if action == "mfa_send":
-                return await self._send(mono_deadline)
-            return await self._verify(code, mono_deadline)
+            self.tapping, self.tap = True, tap
+            try:
+                if action == "accept":
+                    return await self._accept(c, mono_deadline)
+                if action == "mfa_send":
+                    return await self._send(mono_deadline)
+                return await self._verify(code, mono_deadline)
+            except TapAbandoned:
+                # The hook gave up before this request left: nothing was sent (the hub says so).
+                return ap.AccountResult("error")
+            except asyncio.CancelledError:
+                if tap is not None and tap.dispatched:
+                    await self._lost_tap(action)
+                raise
+            finally:
+                self.tapping, self.tap = False, None
+
+    def _dispatch(self):
+        """Called right before each GE request of a tap: marks the tap dispatched, or refuses if the hook
+        already answered (lead ruling Q3 i)."""
+        if self.tap is not None and not self.tap.dispatch():
+            raise TapAbandoned()
+
+    async def _lost_tap(self, action):
+        """The hook timed out after this tap's request may have left (lead ruling Q3 i): no_answer, the
+        debits stay spent, and nothing is retried. A Send code leaves no code form ("No code to enter yet",
+        v16.4 step 7); a Sign in keeps the code row with its no_answer note."""
+        reason = self.acct.get("mfa_reason") or "first"
+        if action == "mfa_send":
+            if self.attempt is not None and self.attempt.stage != "paused":
+                await self._drop_attempt()
+            if self.state() in ("needs_mfa", "bad_credentials", "mfa_unsupported", "mfa_locked"):
+                self._enter("needs_mfa", reason=reason, by_tap=True, last_error="no_answer")
+        elif action == "mfa_verify":
+            if self.state() == "needs_mfa":
+                self._set(last_error="no_answer")
+
+    def _mfa_stage(self):
+        att = self._live_attempt()
+        return "code" if att is not None and att.stage == "code" else "send"
 
     def _fresh_form_after_expiry(self):
         now = self.mono()
@@ -885,6 +935,7 @@ class Account:
             remaining = self._remaining(mono_deadline)
             if remaining <= 0:
                 return None, ap.AccountResult("send_failed")
+            self._dispatch()
             res = await asyncio.wait_for(password_login(session, permits, self.email, self.password),
                                          remaining)
             if not getattr(res, "mfa_required", False):
@@ -927,6 +978,7 @@ class Account:
             p.mint_send(mono_deadline - 1)
         except PermissionError:
             return ap.AccountResult("send_failed")
+        self._dispatch()
         try:
             async with att.session.post(ACC + guard.SEND_A_PATH,
                                         data={"mfaType": p.method, "_csrf": p.mfa["body"]["_csrf"]},
@@ -957,6 +1009,7 @@ class Account:
             p.mint_process(mono_deadline - 1)
         except PermissionError:
             return await self._send_failed(att)
+        self._dispatch()
         att.stage, att.code_at = "code", self.mono()
         try:
             async with att.session.post(ACC + guard.SEND_B_PATH + "?emailType=MFA_VERIFICATION",
@@ -1030,6 +1083,7 @@ class Account:
         except PermissionError:
             return ap.AccountResult("stale")
         location = None
+        self._dispatch()
         try:
             async with att.session.post(ACC + guard.VERIFY_PATH,
                                         data={"mfaType": p.method, "totpCode": code, "_csrf": p.code_form["csrf"]},
@@ -1090,6 +1144,7 @@ class Account:
         path = guard.TERMS_PATH if att.purpose == "terms" else guard.CONSENT_PATH
         body = dict(p.mfa["body"])
         p.accept_page = None
+        self._dispatch()
         try:
             async with att.session.post(ACC + path, data=body, allow_redirects=False,
                                         timeout=aiohttp.ClientTimeout(total=max(0.1, self._remaining(mono_deadline)))

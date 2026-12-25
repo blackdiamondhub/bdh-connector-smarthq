@@ -1,6 +1,7 @@
 """Sign-in against a fake GE (plan v16.3 §1.4, §1.7, §1.8.1, §1.8.6): request counts, limits, holds,
 challenges, the fenced token save and restart reconcile. No test talks to the real GE."""
 import asyncio
+import concurrent.futures
 import json
 import logging
 import os
@@ -378,15 +379,22 @@ class SeamTests(Base):
         acct = self.a
 
         class Stub:
+            """worker.Worker.call: the hook waits ``timeout`` (or ``cut``, a slow worker), then cancels."""
             account = acct
+            cut = None
 
             def start(self):
                 return self
 
             def call(self, coro, timeout):
-                return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
+                fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                try:
+                    return fut.result(min(timeout, self.cut or timeout))
+                except concurrent.futures.TimeoutError:
+                    fut.cancel()
+                    raise
         self.old = worker._worker
-        worker._worker = Stub()
+        self.stub = worker._worker = Stub()
         self.admin = HubUser("admin", is_staff=True, uid=1)
 
     async def asyncTearDown(self):
@@ -421,6 +429,93 @@ class SeamTests(Base):
         self.assertNotEqual(again, first, "a refresh gets a fresh challenge")
         self.assertEqual((await self.tap(first)).outcome, "stale", "the spent one never re-arms")
         self.assertEqual(self.ge_requests(), n, "a stale tap sends nothing")
+
+
+    async def wait_for(self, path, n=1):
+        for _ in range(200):
+            if self.fake.count(path) >= n:
+                return
+            await asyncio.sleep(0.02)
+        self.fail("no request to " + path)
+
+    # -- review round 2, item 3: no challenge for a card whose step is in flight ----------------------
+    async def test_a_second_tab_during_a_paused_send_gets_no_challenge(self):
+        self.fake.b = "slow"
+        tab1 = (await self.read()).challenge
+        tap = asyncio.ensure_future(self.tap(tab1))
+        await self.wait_for(guard.SEND_B_PATH)
+        st = await self.read()                         # the second tab, while GE hasn't answered B
+        self.assertEqual((st.state, st.challenge), ("starting", ""), "no challenge while the step moves")
+        self.assertEqual((await tap).outcome, "sent")
+        st = await self.read()
+        self.assertEqual((st.state, st.mfa_stage), ("needs_mfa", "code"))
+        self.assertTrue(st.challenge, "a fresh one once the tap has ended")
+
+    async def test_a_challenge_for_another_stage_or_attempt_is_stale_before_anything_is_spent(self):
+        ch = (await self.read()).challenge          # drawn for the send stage, no attempt
+        n = self.ge_requests()
+        real = self.a._mfa_stage
+        self.a._mfa_stage = lambda: "code"
+        try:
+            self.assertEqual((await self.tap(ch)).outcome, "stale")
+        finally:
+            self.a._mfa_stage = real
+        self.assertEqual(self.ge_requests(), n)
+        self.a.attempt = type("A", (), {"id": "another", "stage": "send", "cred_gen": self.a.cred_gen,
+                                        "created": self.a.mono(), "code_at": None})()
+        try:
+            self.assertEqual((await self.tap(ch)).outcome, "stale")
+        finally:
+            self.a.attempt = None
+        self.assertEqual(self.ge_requests(), n)
+        self.assertEqual(self.a._episode()["sends"], 0)
+        self.assertEqual((await self.tap(ch)).outcome, "sent", "the challenge wasn't spent by the stale taps")
+
+    # -- lead ruling Q3 i: a hook timeout is no_answer once a request may have left ---------------------
+    async def test_a_timeout_before_anything_left_is_error(self):
+        ch = (await self.read()).challenge
+        n = self.ge_requests()
+        await self.a.lock.acquire()               # the worker is busy: the tap can't start
+        try:
+            self.stub.cut = 0.3
+            res = await self.tap(ch)
+        finally:
+            self.a.lock.release()
+        self.assertEqual(res.outcome, "error")
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.ge_requests(), n, "nothing was sent, and nothing is sent later")
+        self.assertEqual(self.a._episode()["sends"], 0)
+
+    async def test_a_timeout_after_b_left_is_no_answer_with_no_code_form(self):
+        self.fake.b = "slow"
+        self.stub.cut = 0.5
+        res = await self.tap((await self.read()).challenge)
+        self.assertEqual(res.outcome, "no_answer")
+        await asyncio.sleep(0.1)
+        b_path = guard.SEND_B_PATH + "?emailType=MFA_VERIFICATION"
+        self.assertEqual(len(self.fake.posts(b_path)), 1)
+        self.assertEqual(self.a._episode()["sends"], 1, "the debit stands")
+        self.assertIsNone(self.a.attempt, "no code form is kept")
+        self.stub.cut = None
+        st = await self.read()
+        self.assertEqual((st.state, st.mfa_stage, st.last_error), ("needs_mfa", "send", "no_answer"))
+        n = self.ge_requests()
+        self.assertEqual((await self.tap(st.challenge, "mfa_verify", code=fg.GOOD)).outcome, "stale")
+        self.assertEqual((await self.tap((await self.read()).challenge)).outcome, "too_soon")
+        self.assertEqual(self.ge_requests(), n, "no automatic resend, no Verify")
+
+    async def test_a_timeout_after_verify_left_is_no_answer_and_keeps_the_code_row(self):
+        self.assertEqual((await self.tap((await self.read()).challenge)).outcome, "sent")
+        self.fake.c = "slow"
+        self.stub.cut = 0.5
+        res = await self.tap((await self.read()).challenge, "mfa_verify", code=fg.GOOD)
+        self.assertEqual(res.outcome, "no_answer")
+        await asyncio.sleep(0.1)
+        self.stub.cut = None
+        st = await self.read()
+        self.assertEqual((st.state, st.mfa_stage, st.last_error), ("needs_mfa", "code", "no_answer"))
+        self.assertEqual(self.a._episode()["codes"], 1)
+        self.assertEqual(len(self.fake.posts(guard.VERIFY_PATH)), 1, "nothing retried")
 
 
 class CallbackTests(Base):
