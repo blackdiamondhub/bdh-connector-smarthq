@@ -220,10 +220,11 @@ class KeepAliveTests(RefreshBase):
 
 
 class GateTests(RefreshBase):
-    """Lead ruling b: while a rotated token's vault write keeps failing, a reconnect reuses the in-memory
-    session (no grant), only another rotation is blocked; after 10 min the account card shows save_pending;
-    once the access token has expired too, it shows save_failed and nothing is refreshed until the write
-    lands. No password sign-in at any point."""
+    """Lead rulings b and 3, review r3 item 1: while a rotated token's vault write keeps failing, a reconnect
+    reuses the in-memory session (no grant) and only another rotation is blocked. The signed-in card shows
+    save_pending, then save_failed after 10 min, with no push. Once the access token has expired too the
+    account is signed out with one signed_out push, nothing is refreshed, and a write that lands later
+    resumes it. No password sign-in at any point."""
 
     async def signed_in(self):
         self.fake.mfa = False
@@ -267,29 +268,43 @@ class GateTests(RefreshBase):
         a.mono = lambda: now[0]
         await self.unsaved(a)
         st = a.account_state("c1")
-        self.assertEqual((st.state, st.last_error), ("ok", ""))
+        self.assertEqual((st.state, st.last_error), ("ok", "save_pending"))
         now[0] += 599
-        self.assertEqual(a.account_state("c1").last_error, "")
+        self.assertEqual(a.account_state("c1").last_error, "save_pending")
         now[0] += 1
         st = a.account_state("c1")
-        self.assertEqual((st.state, st.last_error), ("ok", "save_pending"))
+        self.assertEqual((st.state, st.last_error), ("ok", "save_failed"))
+        self.assertEqual(self.pushes, [], "a signed-in warning, no push")
 
-    async def test_expiry_with_the_vault_failing_pauses_then_one_rotation_after_the_save(self):
+    async def test_expiry_with_the_vault_failing_signs_out_once_then_resumes_after_the_save(self):
         a = await self.signed_in()
+        stops = []
+        a.on_signed_out = lambda: asyncio.sleep(0, stops.append(1))
         c = await self.unsaved(a, retry_s=0.05)
         c._token_expiration_time = datetime.datetime.now() - datetime.timedelta(seconds=1)
-        self.assertEqual(a.refresh_gate(c.access_valid()), "blocked")
+        for _ in range(5):                             # every reconnect and keepalive check asks again
+            self.assertEqual(a.refresh_gate(c.access_valid()), "blocked")
         rec = asyncio.ensure_future(c._async_wait_and_refresh())
         await asyncio.sleep(0.4)
         self.assertFalse(rec.done(), "the reconnect waits; nothing refreshed")
         self.assertEqual(len(self.grants()), 1)
-        self.assertEqual(a.account_state("c1").last_error, "save_failed")
+        st = a.account_state("c1")
+        self.assertEqual((st.state, a.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
+        self.assertEqual([p[0] for p in self.pushes], ["signed_out"], "one push, however often it is checked")
+        self.assertEqual(stops, [1])
         self.assertEqual(sum("laundry alerts paused" in line for line in self.cap.lines), 1, "logged once")
         self.vault.fail_writes = 0                     # the hub can write again
         await asyncio.wait_for(rec, 5)
+        for _ in range(50):
+            if a.state() == "ok":
+                break
+            await asyncio.sleep(0.02)
         self.assertIsNone(a.unsaved)
+        self.assertEqual(a.state(), "ok", "the saved token resumes the account")
+        self.assertEqual(self.tokens[-1], "RT-SECRET-2")
         self.assertEqual(len(self.grants()), 2, "one rotation once the first is saved")
         self.assertEqual(a.account_state("c1").last_error, "")
+        self.assertEqual(len(self.pushes), 1, "no second push on recovery")
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw, "no password sign-in")
 
     async def test_sign_out_opens_the_gate(self):

@@ -202,6 +202,7 @@ class Account:
         self.signin_unsaved = None          # (token, cred_rev, cred_gen): an automatic sign-in's unsaved token
         self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
         self.unsaved_since = None           # monotonic: when that write first failed
+        self.expired_out = False            # that put the account in the signed-out state (ruling 3)
         self.unsaved_expired = False        # the in-memory access token ran out while it was unsaved
         self.saved = asyncio.Event()        # set when nothing is unsaved
         self.saved.set()
@@ -500,18 +501,44 @@ class Account:
         if not self.unsaved_expired:
             log.warning("rotated token still not saved and the access token expired: laundry alerts paused")
             self.unsaved_expired = True
+            self._spawn(self._expired_out())
         return "blocked"
 
+    async def _expired_out(self):
+        """The in-memory session ran out while its token still isn't saved (lead ruling 3, review r3 item 1):
+        the signed-out error state with the existing signed_out push, once. Nothing is refreshed and no
+        password sign-in starts; the background writer keeps trying, and if it lands the session resumes."""
+        async with self.lock:
+            if self.unsaved is None or not self.unsaved_expired or self.state() != "ok":
+                return
+            self.expired_out = True
+            occ = _rand.token_hex(8)
+            if self.on_signed_out is not None:
+                await self.on_signed_out()
+            self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ)
+            if self.notify is not None:
+                self.notify("signed_out", occ, self.cred_mac[:12], None)
+
+    async def _resume_saved(self):
+        """The token that was stuck is saved after all: back to ok on it (no grant, no password)."""
+        async with self.lock:
+            if not self.expired_out or self.token is None or self.unsaved is not None:
+                return
+            self.expired_out = False
+            if self.state() == "needs_mfa" and self.acct.get("mfa_reason") == "signed_out":
+                self._enter("ok")
+                if self.on_token is not None:
+                    await self.on_token(self.token)
+
     def unsaved_error(self):
-        """The account card's error while a rotated token is unsaved: ``save_failed`` once the session has
-        run out (alerts paused), ``save_pending`` after 10 min of failed writes (alerts still running)."""
+        """The signed-in card's note while a token is unsaved (ux.md v5.10, review r3 item 1): ``save_pending``
+        (info) while the writes are failing, ``save_failed`` (a warning) after 10 min of them; no push for
+        either. Once the session in memory runs out the account is signed out instead (:meth:`_expired_out`)."""
         if self.unsaved is None:
             return ""
-        if self.unsaved_expired:
-            return "save_failed"
         if self.unsaved_since is not None and self.mono() - self.unsaved_since >= UNSAVED_ERROR_S:
-            return "save_pending"
-        return ""
+            return "save_failed"
+        return "save_pending"
 
     def _clear_unsaved(self):
         self.unsaved = None
@@ -568,6 +595,8 @@ class Account:
                 self.saved.set()
             if res == "cred_changed":
                 self._spawn(self.poll())
+            elif res not in (None, "failed") and self.expired_out:
+                self._spawn(self._resume_saved())
 
     async def _write_token(self, token, cred_rev, attempts=3):
         rev = (self.acct.get("rev") or 0) + 1
