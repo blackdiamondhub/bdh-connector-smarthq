@@ -32,6 +32,7 @@ def _empty():
         "removed": [],                       # serials missing from two consecutive vendor lists
         "nicknames": {},                     # serial -> last vendor nickname (registration names)
         "inventory_account": None,           # cred_mac whose machine list the nicknames came from
+        "settings_seen": {},                 # alert setting -> the last value the hub gave (used while it can't say)
     }
 
 

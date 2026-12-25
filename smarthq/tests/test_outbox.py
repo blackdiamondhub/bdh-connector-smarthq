@@ -24,24 +24,35 @@ class FakeHub:
         self.not_sent = 0
         self.phones, self.spoken, self.popups = [], [], []
         self.mine_calls = 0
+        self.down = False          # the broker is unreachable and the SDK has nothing cached: every call raises
+        self.popup_fail = 0
+
+    def _up(self):
+        if self.down:
+            raise ConnectionError("broker down")
 
     def mine(self):
+        self._up()
         self.mine_calls += 1
         if self.refs is None:
             raise OSError("hub busy")
         return list(self.refs)
 
     def setting(self, key, default):
+        self._up()
         return self.settings.get(key, default)
 
     def quiet(self):
+        self._up()
         return self.q
 
     def phone(self, title, message, key, priority):
+        self._up()
         self.phones.append((title, message, key, priority))
         return self.phone_ok
 
     def announce(self, text, speakers, volume):
+        self._up()
         if self.not_sent:
             self.not_sent -= 1
             raise ob.NotSent()
@@ -49,9 +60,14 @@ class FakeHub:
         return {s: "played" for s in speakers}
 
     def popup(self, **kw):
+        self._up()
+        if self.popup_fail:
+            self.popup_fail -= 1
+            raise TimeoutError("no reply")
         self.popups.append(kw)
 
     def silent(self):
+        self._up()
         return "none"
 
 
@@ -140,7 +156,10 @@ class PhoneTests(Base):
     def test_unticked_types_are_not_queued(self):
         self.hub.settings["phone_alerts"] = ["signin"]
         self.hub.settings["announce"] = False
-        self.assertEqual(self.finish(), [])
+        self.assertEqual([i["delivery"] for i in self.finish()], ["popup"])
+        self.assertEqual(self.store.data["outbox"], [], "the pop-up went out at once")
+        self.tick_until(self.clock.t + 120)
+        self.assertEqual((self.hub.phones, self.hub.spoken), ([], []))
 
     def test_signin_is_phone_only(self):
         self.box.signin("bad_credentials", "occ1", "mac")
@@ -387,7 +406,8 @@ class SpokenTests(Base):
     def test_no_speakers_no_items(self):
         self.hub.settings["speakers"] = []
         self.hub.settings["phone_alerts"] = []
-        self.assertEqual(self.finish(), [])
+        self.assertEqual([i["delivery"] for i in self.finish()], ["popup"])
+        self.assertEqual(self.store.data["outbox"], [])
 
 
 class PopupTests(Base):
@@ -433,6 +453,90 @@ class PopupTests(Base):
         self.hub.settings["show_on_screens"] = False
         self.finish(cid="c3")
         self.assertEqual(self.hub.popups, [])
+
+
+class BrokerDownTests(Base):
+    """§5.3 G-finish: a finish or fault while the broker is down, with nothing cached, is saved before any
+    broker call and delivered once the hub is back; what goes out follows the last-known settings, then
+    the defaults."""
+
+    def fault_event(self):
+        return {"serial": "SA000001N", "gen": 3, "fault_id": "f1", "code": "laundry_fault", "at": self.clock.t,
+                "erd_time": "2026-12-21T21:30:00.000Z"}
+
+    def test_finish_with_nothing_cached_is_kept_and_shown_later(self):
+        self.hub.down = True
+        f = fin(at=self.clock.t)
+        items = self.box.finish(f, also=lambda d: d.__setitem__("run_marker", "c1"))
+        self.assertEqual([i["delivery"] for i in items], ["popup"], "defaults: pop-up only")
+        again = Store(self.store.path)            # it is on disk, with the run update, in one write
+        self.assertEqual(again.data.get("run_marker"), "c1")
+        self.assertEqual([i["key"] for i in again.data["outbox"]], ["popup:done:SA000001N:c1"])
+        self.tick_until(self.clock.t + 120)
+        self.assertEqual(self.hub.popups, [], "held while the hub can't answer")
+        self.hub.down = False
+        self.tick_until(self.clock.t + 20)
+        p, = self.hub.popups
+        self.assertEqual(p["key"], "done:SA000001N:2026-12-21T21:16:17.000Z")
+        self.assertEqual(p["message"], "The laundry cycle on BDL Left has completed.")
+        self.assertEqual(self.store.data["outbox"], [])
+        self.assertIn("popup:done:SA000001N:c1", self.store.data["sent"])
+        self.tick_until(self.clock.t + 60)
+        self.assertEqual(len(self.hub.popups), 1, "shown once")
+
+    def test_fault_with_nothing_cached_is_kept_and_shown_later(self):
+        self.hub.down = True
+        items = self.box.fault(self.fault_event())
+        self.assertEqual([i["key"] for i in items], ["popup:fault:SA000001N:f1"])
+        self.assertEqual(len(Store(self.store.path).data["outbox"]), 1)
+        self.hub.down = False
+        self.tick_until(self.clock.t + 20)
+        p, = self.hub.popups
+        self.assertEqual(p["key"], "fault:SA000001N:2026-12-21T21:30:00.000Z")
+        self.assertEqual(p["title"], "Laundry stopped")
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_last_known_settings_are_used_across_a_restart(self):
+        self.finish(cid="c0")                     # the hub answers: its settings are remembered
+        self.tick_until(self.clock.t + 120)
+        self.hub.phones.clear()
+        self.hub.spoken.clear()
+        self.hub.popups.clear()
+        self.store = Store(self.store.path)
+        self.box = self.outbox(self.store)
+        self.hub.down = True
+        items = self.box.finish(fin(at=self.clock.t))
+        self.assertEqual(sorted(i["delivery"] for i in items), ["phone", "popup", "spoken"])
+        self.hub.down = False
+        self.tick_until(self.clock.t + 120)
+        self.assertEqual([k for _, _, k, _ in self.hub.phones], ["done:SA000001N:c1"])
+        self.assertEqual(len(self.hub.spoken), 1)
+        self.assertEqual(len(self.hub.popups), 1)
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_a_setting_turned_off_meanwhile_is_honoured_when_sent(self):
+        self.hub.down = True
+        self.box.finish(fin(at=self.clock.t))
+        self.hub.down = False
+        self.hub.settings["show_on_screens"] = False
+        self.tick_until(self.clock.t + 20)
+        self.assertEqual(self.hub.popups, [])
+        self.assertEqual(self.store.data["outbox"], [])
+
+    def test_a_popup_the_hub_did_not_take_is_retried_then_given_up_when_late(self):
+        self.hub.settings["announce"] = False
+        self.hub.popup_fail = 1
+        self.finish()
+        self.assertEqual(self.hub.popups, [])
+        self.tick_until(self.clock.t + ob.POPUP_RETRY_S + 1)
+        self.assertEqual(len(self.hub.popups), 1)
+        self.hub.down = True
+        self.finish(cid="c2")
+        self.tick_until(self.clock.t + ob.POPUP_LATE_S + 30, step=15)
+        self.hub.down = False
+        self.tick_until(self.clock.t + 30)
+        self.assertEqual(len(self.hub.popups), 1, "too late to show")
+        self.assertEqual(self.store.data["outbox"], [])
 
 
 class TextTests(unittest.TestCase):
