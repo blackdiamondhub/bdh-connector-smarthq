@@ -428,6 +428,36 @@ class TextTests(unittest.TestCase):
             for w in texts.BANNED:
                 self.assertIsNone(re.search(r"\b" + re.escape(w) + r"\b", s, re.I), (w, s))
 
+    def test_machine_names_use_no_kind_word(self):
+        """ux.md v5.8 b: the fallback name is "Laundry machine {serial}" for every kind, and passes the ban."""
+        import re
+        import types
+        from smarthq.connector.worker import Worker
+        ms = {i: types.SimpleNamespace(serial=f"SA00000{i}N", kind=k, nickname=n)
+              for i, (k, n) in enumerate([("washer", ""), ("dryer", ""), ("combo", ""), ("dryer", "Dup"),
+                                          ("washer", "dup"), ("washer", "Left one")])}
+        names = Worker._names(types.SimpleNamespace(engine=types.SimpleNamespace(machines=ms)))
+        self.assertEqual(names["SA000000N"], "Laundry machine SA000000N")
+        self.assertEqual(names["SA000003N"], "Laundry machine SA000003N", "a duplicate nickname isn't used")
+        self.assertEqual(names["SA000005N"], "Left one")
+        for serial, name in names.items():
+            if name == "Left one":
+                continue
+            for w in texts.BANNED:
+                self.assertIsNone(re.search(r"\b" + re.escape(w) + r"\b", name, re.I), (w, name))
+
+    def test_times_dont_break(self):
+        self.assertNotIn(" ", texts.clock(1_800_000_000))
+        self.assertNotIn(" ", texts.time_range(1_800_000_000 - 6000, 1_800_000_000))
+        self.assertIn(texts.NBSP, texts.clock(1_800_000_000, tz=False))
+
+    def test_signin_pushes_name_the_home_network(self):
+        for r in ("signed_out", "needs_terms", "needs_consent", "mfa_unsupported"):
+            self.assertIn(texts.HOME_NETWORK, texts.SIGNIN[r], r)
+        self.assertEqual(texts.SIGNIN["bad_credentials"],
+                         "GE refused the email or password. Check them in Settings → GE SmartHQ on the hub.")
+        self.assertEqual(texts.FAULT_PHONE_TITLE, "Laundry stopped")
+
     def test_message_template(self):
         self.assertEqual(texts.message_text("", "X"), texts.DEFAULT_MESSAGE)
         self.assertEqual(texts.message_text("{machine} {other}", "X"), "X {other}")

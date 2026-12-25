@@ -341,14 +341,15 @@ class Worker:
         await self._io(self.ap.signal, key, sig)
 
     def _names(self):
-        """serial -> the default registration name (§2): the nickname if set and unique, else kind + serial."""
+        """serial -> the default registration name (§2): the nickname if set and unique, else
+        ``Laundry machine {serial}`` (ux.md v5.8 b: the kind is never named)."""
         ms = [m for m in self.engine.machines.values() if m.serial and m.kind]
         counts = collections.Counter(m.nickname.strip().casefold() for m in ms if m.nickname.strip())
         out = {}
         for m in ms:
             nick = m.nickname.strip()
             out[m.serial] = nick if nick and counts[nick.casefold()] == 1 else \
-                f"{d.KIND_WORDS.get(m.kind, 'Laundry')} {m.serial}"
+                texts.machine_name(m.serial)
         return out
 
     async def _register_all(self):

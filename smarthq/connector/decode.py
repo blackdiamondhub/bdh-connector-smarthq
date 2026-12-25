@@ -23,7 +23,6 @@ REMOTE = "0x2039"
 READ = (MODEL, SERIAL, TYPE, STATE, SUB_CYCLE, END_OF_CYCLE, REMAINING, CYCLE, DELAY, DOOR, LOCK, REMOTE)
 
 KINDS = {"01": "dryer", "02": "washer", "17": "combo"}
-KIND_WORDS = {"dryer": "Dryer", "washer": "Washer", "combo": "Washer-dryer"}
 
 STATES = {2: "running", 3: "paused", 4: "finished", 5: "delayed", 6: "delayed", 7: "delayed", 8: "fault",
           0: "off", 1: "standby", 9: "standby", 10: "standby", 128: "standby"}

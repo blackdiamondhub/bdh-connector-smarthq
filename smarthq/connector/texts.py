@@ -17,9 +17,12 @@ POPUP_TTL_S = 15
 CHIME = "ding-dong"
 
 DONE_TITLE = "Laundry done"
-FAULT_PHONE_TITLE = "Stopped with a fault"
+FAULT_PHONE_TITLE = "Laundry stopped"
 FAULT_POPUP_TITLE = "Laundry stopped"
 SIGNIN_TITLE = "Can't sign in to SmartHQ"
+# The name a machine gets when GE has no unique nickname for it (ux.md v5.8 b): never "washer"/"dryer".
+MACHINE_FALLBACK = "Laundry machine {serial}"
+HOME_NETWORK = "open Settings → GE SmartHQ on the hub from a phone or computer on the home network (Wi-Fi or VPN)"
 
 FAULT_PHONE = {
     "drain_timeout": "{name} stopped before the end: the water didn't drain. Check the drain hose and filter, "
@@ -40,20 +43,19 @@ SIGNAL_TEXT = {
 SIGNAL_GUEST = "The laundry cycle stopped before the end."
 
 SIGNIN = {
-    "signed_out": "The hub is signed out of SmartHQ, so laundry alerts are paused. To sign back in, open Settings "
-                  "→ GE SmartHQ on the hub from a phone or computer on the home network (Wi-Fi or VPN).",
-    "bad_credentials": "SmartHQ refused the email or password. Check them in Settings → GE SmartHQ on the hub.",
-    "needs_terms": "GE wants its updated terms accepted before the hub can read your laundry machines. Open "
-                   "Settings → GE SmartHQ on the hub from your phone or computer to accept them.",
+    "signed_out": f"The hub is signed out of SmartHQ, so laundry alerts are paused. To sign back in, "
+                  f"{HOME_NETWORK}.",
+    "bad_credentials": "GE refused the email or password. Check them in Settings → GE SmartHQ on the hub.",
+    "needs_terms": "GE wants its updated terms accepted before the hub can read your laundry machines. To "
+                   f"accept them, {HOME_NETWORK}.",
     "needs_consent": "GE wants you to allow the hub to use your SmartHQ account before it can read your laundry "
-                     "machines. Open Settings → GE SmartHQ on the hub from your phone or computer to allow it.",
-    "mfa_unsupported": "SmartHQ asked for a sign-in step the hub can't do, so laundry alerts are paused. Open "
-                       "Settings → GE SmartHQ on the hub from your phone or computer to see what to do.",
+                     f"machines. To allow it, {HOME_NETWORK}.",
+    "mfa_unsupported": "SmartHQ asked for a sign-in step the hub can't do, so laundry alerts are paused. To see "
+                       f"what to do, {HOME_NETWORK}.",
     "refused": "SmartHQ is refusing sign-ins from the hub for now. The hub tries again by itself at {when}.",
 }
 
-# ux.md §1.1 asks for one cycle label map; ux.md hasn't supplied it, so every cycle uses the "no cycle name"
-# form until it does (open question to the lead).
+# Cycle labels (ux.md §1.1): deferred past b1, so every cycle uses the "no cycle name" form.
 CYCLE_LABELS = {}
 
 _logged = set()
@@ -138,8 +140,9 @@ def _tz(dt):
 def clock(ts, tz=True):
     """``3:32 PM MST`` in the hub's time zone (the runtime sets TZ from BDH_TIME_ZONE)."""
     dt = _local(ts)
-    s = f"{dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
-    return f"{s} {_tz(dt)}".strip() if tz else s
+    s = f"{dt.hour % 12 or 12}:{dt.minute:02d}{NBSP}{'AM' if dt.hour < 12 else 'PM'}"
+    z = _tz(dt)
+    return f"{s}{NBSP}{z}" if tz and z else s
 
 
 def duration(seconds):
@@ -151,7 +154,8 @@ def duration(seconds):
 
 
 def time_range(start, end):
-    """``1:50–3:32 PM MST``; both halves get AM/PM when they differ."""
+    """``1:50–3:32 PM MST`` (no-break spaces, so a line never breaks inside it); both halves get AM/PM when
+    they differ."""
     a, b = _local(start), _local(end)
     if (a.hour < 12) == (b.hour < 12) and a.date() == b.date():
         return f"{a.hour % 12 or 12}:{a.minute:02d}–{clock(end)}"
@@ -201,5 +205,9 @@ def all_strings():
     """Every fixed user-facing string, for the word-ban test."""
     out = [DEFAULT_MESSAGE, DONE_TITLE, FAULT_PHONE_TITLE, FAULT_POPUP_TITLE, SIGNIN_TITLE, SIGNAL_GUEST]
     out += list(FAULT_PHONE.values()) + list(FAULT_SPOKEN.values()) + list(SIGNAL_TEXT.values())
-    out += list(SIGNIN.values())
+    out += list(SIGNIN.values()) + [machine_name("SA000001N")]
     return out
+
+
+def machine_name(serial):
+    return MACHINE_FALLBACK.replace("{serial}", serial)
