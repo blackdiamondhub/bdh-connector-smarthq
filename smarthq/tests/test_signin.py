@@ -8,6 +8,9 @@ import tempfile
 import time
 import unittest
 
+from bdh_sdk.identity import HubUser
+
+from smarthq import connector
 from smarthq.connector import guard
 from smarthq.connector import signin as si
 from smarthq.connector.store import Store
@@ -185,11 +188,20 @@ class SendTests(Base):
         a = await self.mfa_ready()
         ch = self.challenge(a).challenge
         other = a.account_state("c1").challenge
-        self.assertEqual(ch, other, "another tab reading the card doesn't void the challenge")
+        self.assertNotEqual(ch, other, "every actionable read gets its own challenge")
         self.assertEqual((await self.tap(a, "mfa_send", challenge=ch)).outcome, "sent")
         n = self.ge_requests()
+        self.assertEqual((await self.tap(a, "mfa_send", challenge=other)).outcome, "stale",
+                         "the other tab's challenge was for the same GE step: spent with it")
         self.assertEqual((await self.tap(a, "mfa_send", challenge=ch)).outcome, "stale")
         self.assertEqual(self.ge_requests(), n)
+
+    async def test_another_tab_reading_keeps_mine_valid(self):
+        a = await self.mfa_ready()
+        mine = self.challenge(a).challenge
+        for _ in range(5):
+            a.account_state("c1")
+        self.assertEqual((await self.tap(a, "mfa_send", challenge=mine)).outcome, "sent")
 
     async def test_wrong_cred_rev_and_bad_format_send_nothing(self):
         a = await self.mfa_ready()
@@ -301,6 +313,62 @@ class SendTests(Base):
         n = self.ge_requests()
         self.assertEqual((await self.tap(a, "mfa_send")).outcome, "too_many")
         self.assertEqual(self.ge_requests(), n)
+
+
+class SeamTests(Base):
+    """Item 2 through the hub/runtime seam: ``connector.account`` / ``connector.accept`` on the worker loop."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        from smarthq.connector import worker
+        self.a = await self.mfa_ready()
+        loop = asyncio.get_running_loop()
+        acct = self.a
+
+        class Stub:
+            account = acct
+
+            def start(self):
+                return self
+
+            def call(self, coro, timeout):
+                return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
+        self.old = worker._worker
+        worker._worker = Stub()
+        self.admin = HubUser("admin", is_staff=True, uid=1)
+
+    async def asyncTearDown(self):
+        from smarthq.connector import worker
+        worker._worker = self.old
+        await super().asyncTearDown()
+
+    async def read(self):
+        return await asyncio.to_thread(connector.account, self.admin, "c1")
+
+    async def tap(self, challenge, action="mfa_send", code=None, within=20):
+        return await asyncio.to_thread(connector.accept, challenge, self.admin, "c1",
+                                       (time.time() + within) * 1000, action, code)
+
+    async def test_two_tabs_get_different_challenges_one_tap_wins(self):
+        one, two = (await self.read()).challenge, (await self.read()).challenge
+        self.assertTrue(one and two)
+        self.assertNotEqual(one, two)
+        self.assertEqual((await self.tap(two)).outcome, "sent")
+        n = self.ge_requests()
+        self.assertEqual((await self.tap(one)).outcome, "stale")
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_refresh_after_a_spent_undelivered_tap(self):
+        first = (await self.read()).challenge
+        # The tap reaches the connector and spends the step, but its answer never gets back to the page.
+        res = await self.tap(first)
+        self.assertEqual(res.outcome, "sent")
+        n = self.ge_requests()
+        again = (await self.read()).challenge
+        self.assertTrue(again)
+        self.assertNotEqual(again, first, "a refresh gets a fresh challenge")
+        self.assertEqual((await self.tap(first)).outcome, "stale", "the spent one never re-arms")
+        self.assertEqual(self.ge_requests(), n, "a stale tap sends nothing")
 
 
 class CallbackTests(Base):

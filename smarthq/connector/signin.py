@@ -573,21 +573,21 @@ class Account:
             return None
         return att
 
+    CHALLENGES_MAX = 16
+
     def _challenge(self, cred_rev, purpose, stage):
-        """A challenge for the current step. An earlier one for the same step stays valid: another tab
-        reading the card doesn't void it. Whichever tap comes first consumes the step."""
+        """A fresh challenge for every actionable read (§1.7.2). Earlier ones for the same step stay valid,
+        so another tab reading the card doesn't void this one; the first tap bumps the step and so spends
+        every challenge of that step: one tap per GE step, however many IDs were handed out."""
         now = self.mono()
-        for cid, c in self.challenges.items():
-            if (c["step"] == self.step and c["cred_rev"] == cred_rev and c["purpose"] == purpose
-                    and c["stage"] == stage and c["expires"] - now > CHALLENGE_S / 2):
-                return cid
-        self.challenges = {k: c for k, c in self.challenges.items()
-                           if c["step"] == self.step and c["expires"] > now}
+        live = {k: c for k, c in self.challenges.items() if c["step"] == self.step and c["expires"] > now}
+        while len(live) >= self.CHALLENGES_MAX:
+            del live[min(live, key=lambda k: live[k]["expires"])]
         cid = _rand.token_hex(16)
         att = self.attempt
-        self.challenges[cid] = {"step": self.step, "purpose": purpose, "stage": stage, "cred_rev": cred_rev,
-                                "cred_gen": self.cred_gen, "attempt": att.id if att else None,
-                                "expires": now + CHALLENGE_S}
+        live[cid] = {"step": self.step, "purpose": purpose, "stage": stage, "cred_rev": cred_rev,
+                     "cred_gen": self.cred_gen, "attempt": att.id if att else None, "expires": now + CHALLENGE_S}
+        self.challenges = live
         return cid
 
     def account_state(self, cred_rev):
