@@ -56,6 +56,7 @@ HOLD_LOCKED_S = 3600
 BUSY_DEFAULT_S, BUSY_MAX_S = 300, 21600
 BACKOFF_S = (900, 1800, 3600, 21600)
 ROTATE_RETRY_S = 5         # first retry of an unsaved rotated token (doubling to 5 min)
+UNSAVED_ERROR_S = 600      # after 10 min of failed writes the account card shows an error (lead ruling b)
 SAVE_S = 600               # save_until: 10 min after the code was taken
 FINISH_POLL_S = 30         # the token exchange retries once within 30 s of the callback
 EXCHANGE_TIMEOUT_S = 10
@@ -193,7 +194,9 @@ class Account:
         self.started = False                # the first credential read succeeded
         self.retry_auto = False             # the last automatic sign-in failed transiently: retry when due
         self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
-        self.saved = asyncio.Event()        # set when nothing is unsaved: the refresh gate
+        self.unsaved_since = None           # monotonic: when that write first failed
+        self.unsaved_expired = False        # the in-memory access token ran out while it was unsaved
+        self.saved = asyncio.Event()        # set when nothing is unsaved
         self.saved.set()
         self.retry_task = None
 
@@ -439,13 +442,36 @@ class Account:
                 return
             await self._auto_signin(reason="signed_out")
 
-    async def refresh_gate(self):
-        """The client awaits this before every refresh-token grant (proactive or on reconnect): while a
-        rotated token is waiting for its vault write, no further rotation may start (§1.4)."""
-        await self.saved.wait()
+    def refresh_gate(self, access_valid):
+        """The client asks this before every refresh-token grant, proactive or on reconnect (§1.4, lead
+        ruling b). While a rotated token is waiting for its vault write no further rotation may start, but
+        alerts must not stop: ``reuse`` keeps the in-memory session (its access token is still good);
+        ``blocked`` once that has expired too, which the card shows as an error, with no refresh until the
+        write lands; ``go`` otherwise."""
+        if self.unsaved is None:
+            return "go"
+        if access_valid:
+            return "reuse"
+        if not self.unsaved_expired:
+            log.warning("rotated token still not saved and the access token expired: laundry alerts paused")
+            self.unsaved_expired = True
+        return "blocked"
+
+    def unsaved_error(self):
+        """The account card's error while a rotated token is unsaved: ``save_failed`` once the session has
+        run out (alerts paused), ``save_pending`` after 10 min of failed writes (alerts still running)."""
+        if self.unsaved is None:
+            return ""
+        if self.unsaved_expired:
+            return "save_failed"
+        if self.unsaved_since is not None and self.mono() - self.unsaved_since >= UNSAVED_ERROR_S:
+            return "save_pending"
+        return ""
 
     def _clear_unsaved(self):
         self.unsaved = None
+        self.unsaved_since = None
+        self.unsaved_expired = False
         self.saved.set()
         t, self.retry_task = self.retry_task, None
         if t is not None and not t.done() and t is not asyncio.current_task():
@@ -460,6 +486,8 @@ class Account:
             res = await self._write_token(refresh_token, self.acct.get("cred_rev") or "")
             if res == "failed":
                 log.info("rotated token not saved yet; retrying in the background")
+                if self.unsaved is None:
+                    self.unsaved_since = self.mono()
                 self.unsaved = refresh_token
                 self.saved.clear()
                 if self.retry_task is None or self.retry_task.done():
@@ -490,6 +518,8 @@ class Account:
                 self.retry_task = None
             if self.unsaved is None or res != "failed":
                 self.unsaved = None
+                self.unsaved_since = None
+                self.unsaved_expired = False
                 self.saved.set()
             if res == "cred_changed":
                 self._spawn(self.poll())
@@ -707,6 +737,10 @@ class Account:
         if acct.get("retry_at"):
             kw["retry_at"] = acct["retry_at"]
         if state == "ok":
+            # A rotated token that won't save (lead ruling b): an error on the card after 10 min, and another
+            # once the in-memory session has run out too.
+            kw["last_error"] = self.unsaved_error() or (last_error if last_error not in ("save_pending",
+                                                                                      "save_failed") else "")
             machines = tuple(self.machines())[:ap.MAX_ACCOUNT_MACHINES]
             if machines:
                 kw.update(machines=machines, machines_cred_rev=cred_rev)

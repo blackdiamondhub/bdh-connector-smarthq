@@ -161,6 +161,12 @@ class Worker:
             client = self.client_cls(refresh_token=token, queue=self.queue, on_token=self.account.rotated,
                                      ws_authority=self.ws_authority, ssl_context=self.session_kw.get("ssl_context"),
                                      refresh_gate=self.account.refresh_gate, account=self.account.cred_mac)
+            prev = self.client
+            if prev is not None and prev._refresh_token == token and prev.account == client.account:
+                # The same session carries over: while a rotated token is unsaved, a new client reconnects on
+                # the in-memory access token instead of rotating again (lead ruling b).
+                client._access_token = prev._access_token
+                client._token_expiration_time = prev._token_expiration_time
             self.client = client
             revoked, wait = False, 0
             try:

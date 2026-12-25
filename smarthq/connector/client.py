@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 
 WS_AUTHORITY = ("wss", "ws-us-west-2.brillion.geappliances.com", 443)  # reviewed in M0b (lead, 13:05 PT)
 MAC_RE = re.compile(r"[0-9A-F]{12}")
+PROACTIVE_RETRY_S, PROACTIVE_RETRY_MAX_S = 30, 600   # a failed proactive refresh: 30 s doubling to 10 min
 _conn_ids = itertools.count(1)
 
 
@@ -156,7 +157,8 @@ class ReadOnlyClient(GeWebsocketClient):
         super().__init__("", "", "US", refresh_token=refresh_token, ssl_context=ssl_context,
                          proactive_token_refresh=True, max_retries=None, **kw)
         self.queue, self.on_token = queue, on_token
-        self.refresh_gate = refresh_gate    # async () -> None: waits while a rotated token isn't saved yet
+        self.refresh_gate = refresh_gate    # (access_valid) -> "go" | "reuse" | "blocked" (Account.refresh_gate)
+        self.next_refresh_at, self.refresh_step = 0.0, 0
         self.retry_after = None
         self.account = account              # the cred_mac whose token this client holds (inventory fence)
         self.ws_authority = ws_authority
@@ -176,8 +178,14 @@ class ReadOnlyClient(GeWebsocketClient):
         if not self._session or not self._refresh_token:
             raise Revoked("no refresh token")
         if self.refresh_gate is not None:
-            # One rotated token awaiting its vault write at a time: no new rotation until it is saved.
-            await self.refresh_gate()
+            # One rotated token awaiting its vault write at a time (§1.4, lead ruling b): while one is unsaved,
+            # a reconnect keeps the in-memory session (no grant, no new rotation); once that access token has
+            # expired too, nothing is refreshed until the write lands, and the account shows the error.
+            verdict = self.refresh_gate(self.access_valid())
+            if verdict == "reuse":
+                return
+            if verdict == "blocked":
+                raise Transient("rotated token not saved and the access token expired")
         try:
             token = await refresh_grant(self._session, self._refresh_token)
         except Transient as exc:
@@ -205,6 +213,61 @@ class ReadOnlyClient(GeWebsocketClient):
         delay = super()._get_retry_delay()
         ra, self.retry_after = self.retry_after, None
         return float(max(delay, ra or 0))
+
+    def access_valid(self):
+        """The in-memory access token is there and not past its (library-shortened) expiry."""
+        return bool(self._access_token) and not self.is_token_expiring_soon(buffer_seconds=0)
+
+    # -- keepalive and proactive refresh (review round 2, item 2) -----------------------------------
+    async def _keep_alive(self, keepalive=_wsc.KEEPALIVE_TIMEOUT):
+        """gehomesdk's loop, except a refresh that fails for a transient reason (429, 5xx, the network)
+        neither ends the loop nor retries at once: the socket keeps being pinged and the next try waits
+        for the backoff and any Retry-After. A rotation that is waiting for its vault write is never
+        followed by another one; the socket runs on the in-memory token until it expires (ruling b)."""
+        refresh_buffer = max(self._token_refresh_buffer, float(keepalive))
+        loop = asyncio.get_running_loop()
+        self.next_refresh_at, self.refresh_step = 0.0, 0
+        while self.available:
+            await asyncio.sleep(keepalive)
+            if not self.available:
+                return
+            if self._proactive_token_refresh and self.is_token_expiring_soon(buffer_seconds=refresh_buffer):
+                verdict = self.refresh_gate(self.access_valid()) if self.refresh_gate is not None else "go"
+                if verdict == "blocked":
+                    # Expired with the rotation unsaved: drop the socket; reconnects refresh nothing until
+                    # the write lands.
+                    await self._close_socket(quiet=True)
+                    return
+                if verdict == "go" and loop.time() >= self.next_refresh_at:
+                    done = await self._proactive_once()
+                    if done:
+                        return
+            await self._send_ping()
+
+    async def _proactive_once(self):
+        """One proactive refresh. True when the socket was closed (rotated, or refused for good)."""
+        if self._session is None:
+            return False
+        try:
+            await self.async_refresh_credentials()
+        except GeAuthFailedError as err:
+            self._last_error = err
+            await self._close_socket(quiet=True)
+            return True
+        except (aiohttp.ClientError, asyncio.TimeoutError, GeGeneralServerError, GeRequestError) as err:
+            backoff = min(PROACTIVE_RETRY_S * 2 ** self.refresh_step, PROACTIVE_RETRY_MAX_S)
+            self.refresh_step += 1
+            wait = max(backoff, getattr(err, "retry_after", None) or 0)
+            self.retry_after = None   # spent here; the reconnect wait isn't lengthened by it
+            self.next_refresh_at = asyncio.get_running_loop().time() + wait
+            log.info("proactive refresh failed (%s); next try in %ds", type(err).__name__, int(wait))
+            return False
+        self._reconnect_immediately = True
+        await self._close_socket(quiet=True)
+        return True
+
+    async def _proactive_refresh_and_rotate(self):
+        await self._proactive_once()
 
     # -- a rotated refresh token goes to the vault at once ------------------------------------------
     async def _store_oauth_token(self, oauth_token, *, require_refresh_token=False):

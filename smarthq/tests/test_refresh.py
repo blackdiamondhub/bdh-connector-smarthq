@@ -2,10 +2,11 @@
 revocation; 429, 5xx, other 4xx and the network are transient and never lead to a password sign-in. One
 rotated token may wait for its vault write at a time, across proactive refresh and reconnect."""
 import asyncio
-import time
+import datetime
 
 from smarthq.connector import client as cl
 from smarthq.connector import guard
+from smarthq.connector import signin as si
 from smarthq.tests import fakege as fg
 from smarthq.tests.test_signin import Base
 
@@ -137,67 +138,174 @@ class ClientTests(RefreshBase):
         self.assertFalse(c._reconnect_immediately)
 
 
+class KeepAliveTests(RefreshBase):
+    """Review round 2, item 2: a proactive refresh that fails transiently keeps the socket pinged and
+    schedules the next try after the backoff and any Retry-After; it recovers with one rotation."""
+
+    class Client(cl.ReadOnlyClient):
+        @property
+        def available(self):
+            return self.up
+
+        async def _send_ping(self):
+            self.pings += 1
+
+        async def _close_socket(self, *, clear=False, quiet=False):
+            self.up = False
+
+    def client(self, gate=None, on_token=None):
+        async def rotated(tok):
+            self.rotations.append(tok)
+
+        kw = self.srv.session_kw()
+        c = self.Client(refresh_token="RT-SECRET-1", queue=asyncio.Queue(), on_token=on_token or rotated,
+                        ssl_context=kw["ssl_context"], refresh_gate=gate)
+        c.up, c.pings = True, 0
+        return c
+
+    async def test_a_429_keeps_pinging_honours_retry_after_then_recovers(self):
+        c = self.client()
+        await c.async_get_credentials(self.session())
+        self.assertEqual(len(self.grants()), 1)
+        c._token_expiration_time = datetime.datetime.now() + datetime.timedelta(seconds=20)  # inside the buffer
+        self.fake.refresh = [429]
+        loop = asyncio.get_running_loop()
+        task = asyncio.ensure_future(c._keep_alive(0.01))
+        await asyncio.sleep(0.3)
+        self.assertFalse(task.done(), "a transient failure doesn't end the keepalive")
+        self.assertEqual(len(self.grants()), 2, "one try, not one per ping")
+        self.assertGreater(c.pings, 5, "the socket is still pinged")
+        self.assertGreaterEqual(c.next_refresh_at - loop.time(), 6, "Retry-After 7 s is honoured")
+        self.assertTrue(c.up)
+        self.assertIsNone(c._last_error)
+        self.assertIsNone(c.retry_after, "spent by the keepalive, not added to a reconnect wait")
+        c.next_refresh_at = 0.0                                  # the wait is over
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(len(self.grants()), 3)
+        self.assertEqual(self.rotations, ["RT-SECRET-2", "RT-SECRET-2"][:len(self.rotations)])
+        self.assertTrue(c._reconnect_immediately)
+        self.assertFalse(c.up, "rotated: the socket is recycled on the new token")
+        self.assertIsNone(c._last_error)
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), 0)
+
+    async def test_backoff_without_retry_after_doubles(self):
+        c = self.client()
+        await c.async_get_credentials(self.session())
+        c._token_expiration_time = datetime.datetime.now() + datetime.timedelta(seconds=20)
+        self.fake.refresh = [503, 503]
+        loop = asyncio.get_running_loop()
+        old = cl.PROACTIVE_RETRY_S
+        cl.PROACTIVE_RETRY_S = 0.1
+        try:
+            task = asyncio.ensure_future(c._keep_alive(0.01))
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(self.grants()), 2)
+            self.assertAlmostEqual(c.next_refresh_at - loop.time(), 0.1, delta=0.06)
+            await asyncio.sleep(0.12)
+            self.assertEqual(len(self.grants()), 3)
+            self.assertAlmostEqual(c.next_refresh_at - loop.time(), 0.2, delta=0.06)
+            await asyncio.wait_for(task, 2)                     # the third try succeeds
+            self.assertEqual(len(self.grants()), 4)
+        finally:
+            cl.PROACTIVE_RETRY_S = old
+
+    async def test_a_revocation_ends_the_keepalive_with_the_error(self):
+        c = self.client()
+        await c.async_get_credentials(self.session())
+        c._token_expiration_time = datetime.datetime.now() + datetime.timedelta(seconds=20)
+        self.fake.refresh = [401]
+        await asyncio.wait_for(c._keep_alive(0.01), 2)
+        self.assertIsInstance(c._last_error, cl.Revoked)
+        self.assertFalse(c.up)
+
+
 class GateTests(RefreshBase):
-    """The Account's refresh gate: a rotated token whose vault write keeps failing blocks the next grant
-    (proactive or reconnect) until it is saved, so there is never a second unsaved rotation."""
+    """Lead ruling b: while a rotated token's vault write keeps failing, a reconnect reuses the in-memory
+    session (no grant), only another rotation is blocked; after 10 min the account card shows save_pending;
+    once the access token has expired too, it shows save_failed and nothing is refreshed until the write
+    lands. No password sign-in at any point."""
 
     async def signed_in(self):
         self.fake.mfa = False
         a = self.account()
         await a.start()
         self.assertEqual(a.state(), "ok")
+        self.pw = self.fake.count("/oauth2/g_authenticate")
         return a
 
-    async def test_failing_vault_blocks_the_next_rotation_then_one_retry_saves(self):
-        a = await self.signed_in()
-        writes = len(self.vault.writes)
-        pw = self.fake.count("/oauth2/g_authenticate")
+    async def unsaved(self, a, retry_s=3600):
+        """A client whose first rotation couldn't be saved (the vault keeps failing)."""
         self.vault.fail_writes = 10 ** 6
-        from smarthq.connector import signin as si
-        old, si.ROTATE_RETRY_S = si.ROTATE_RETRY_S, 0.05
-        try:
-            c = self.client(gate=a.refresh_gate, on_token=a.rotated)
-            await c.async_get_credentials(self.session())          # rotation 1: the write fails
-            self.assertEqual(a.unsaved, "RT-SECRET-2")
-            self.assertFalse(a.saved.is_set())
-            retry = a.retry_task
-            self.assertIsNotNone(retry)
-            grants = len(self.grants())
-            # A proactive refresh and a reconnect both wait at the gate: no grant leaves.
-            pro = asyncio.ensure_future(c._proactive_refresh_and_rotate())
-            c._get_retry_delay = lambda: 0.0
-            rec = asyncio.ensure_future(c._async_wait_and_refresh())
-            await asyncio.sleep(0.4)
-            self.assertEqual(len(self.grants()), grants, "no rotation while one is unsaved")
-            self.assertIs(a.retry_task, retry, "one retry task, never a second")
-            self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw)
-            # A second rotated() call with the same failing vault doesn't spawn another writer.
-            await a.rotated("RT-SECRET-2")
-            self.assertIs(a.retry_task, retry)
-            self.vault.fail_writes = 0
-            await asyncio.wait_for(retry, 2)
-            self.assertTrue(a.saved.is_set())
-            self.assertIsNone(a.unsaved)
-            await asyncio.wait_for(asyncio.gather(pro, rec), 5)
-            self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw, "no password sign-in")
-            self.assertGreater(len(self.vault.writes), writes)
-        finally:
-            si.ROTATE_RETRY_S = old
+        self.old_retry, si.ROTATE_RETRY_S = si.ROTATE_RETRY_S, retry_s
+        self.addCleanup(setattr, si, "ROTATE_RETRY_S", self.old_retry)
+        c = self.client(gate=a.refresh_gate, on_token=a.rotated)
+        await c.async_get_credentials(self.session())
+        self.assertEqual(a.unsaved, "RT-SECRET-2")
+        self.assertEqual(len(self.grants()), 1)
+        c._get_retry_delay = lambda: 0.01
+        return c
+
+    async def test_a_reconnect_during_the_failure_reuses_the_session(self):
+        a = await self.signed_in()
+        c = await self.unsaved(a)
+        retry = a.retry_task
+        self.assertIsNotNone(retry)
+        for _ in range(3):
+            self.assertTrue(await c._async_wait_and_refresh())
+        self.assertEqual(len(self.grants()), 1, "no second rotation while one is unsaved")
+        self.assertEqual(self.fake.count("/v1/websocket"), 4, "but the socket reconnects each time")
+        self.assertIsNone(c._last_error)
+        self.assertIs(a.retry_task, retry, "one writer, never a second")
+        await a.rotated("RT-SECRET-2")
+        self.assertIs(a.retry_task, retry)
+        self.assertEqual(a.account_state("c1").state, "ok")
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
+
+    async def test_the_card_error_starts_at_ten_minutes(self):
+        a = await self.signed_in()
+        now = [1000.0]
+        a.mono = lambda: now[0]
+        await self.unsaved(a)
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", ""))
+        now[0] += 599
+        self.assertEqual(a.account_state("c1").last_error, "")
+        now[0] += 1
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", "save_pending"))
+
+    async def test_expiry_with_the_vault_failing_pauses_then_one_rotation_after_the_save(self):
+        a = await self.signed_in()
+        c = await self.unsaved(a, retry_s=0.05)
+        c._token_expiration_time = datetime.datetime.now() - datetime.timedelta(seconds=1)
+        self.assertEqual(a.refresh_gate(c.access_valid()), "blocked")
+        rec = asyncio.ensure_future(c._async_wait_and_refresh())
+        await asyncio.sleep(0.4)
+        self.assertFalse(rec.done(), "the reconnect waits; nothing refreshed")
+        self.assertEqual(len(self.grants()), 1)
+        self.assertEqual(a.account_state("c1").last_error, "save_failed")
+        self.assertEqual(sum("laundry alerts paused" in line for line in self.cap.lines), 1, "logged once")
+        self.vault.fail_writes = 0                     # the hub can write again
+        await asyncio.wait_for(rec, 5)
+        self.assertIsNone(a.unsaved)
+        self.assertEqual(len(self.grants()), 2, "one rotation once the first is saved")
+        self.assertEqual(a.account_state("c1").last_error, "")
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw, "no password sign-in")
 
     async def test_sign_out_opens_the_gate(self):
         a = await self.signed_in()
         self.vault.fail_writes = 10 ** 6
         await a.rotated("RT-SECRET-2")
-        self.assertFalse(a.saved.is_set())
+        self.assertEqual(a.refresh_gate(False), "blocked")
         self.vault.fail_writes = 0
         await a.revoked()
-        self.assertTrue(a.saved.is_set())
+        self.assertEqual(a.refresh_gate(False), "go")
         self.assertIsNone(a.retry_task)
 
     async def test_expiry_reconnect_with_saved_token_is_one_grant(self):
         a = await self.signed_in()
         c = self.client(gate=a.refresh_gate, on_token=a.rotated)
         await c.async_get_credentials(self.session())
-        self.assertTrue(a.saved.is_set())
+        self.assertIsNone(a.unsaved)
         self.assertEqual(len(self.grants()), 1)
         self.assertEqual(a.token, "RT-SECRET-2")
