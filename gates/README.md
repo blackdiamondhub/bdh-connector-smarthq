@@ -112,8 +112,10 @@ MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
 `summary.txt` ends with `RESULT PASS|FAIL`. Missing evidence is FAIL, not skipped:
 - `recorded-on-D`: recorded mode needs a digest ref and a memory sample span of at least 2 h.
 - G-spec: both the start and the end spec checks must PASS.
-- G-finish: exactly one `alerts.push` in the audit, allowed, created after the hub is back. A denial, a
-  duplicate or an early push fails.
+- G-finish: exactly one `alerts.push` in the audit, allowed, created at or after the hub's restart call
+  (`outage.json` `start_called`; the audit has whole seconds), and the hub seen back by the health poll. The
+  poll's time is not the bound: it can lag the hub's real recovery, and the connector's retry may land first.
+  A denial, a duplicate, a push before the restart or a missing `outage.json` fails.
 - G-egress: every report row is an allowlisted GE host on 443, the gateway log runs from boot, and it
   has no refused CONNECT and no attempt at the foreign callback host.
 - audit and app log: missing or empty fails.

@@ -113,6 +113,19 @@ def no_push(a):
     a["entries"] = [x for x in a["entries"] if x[1] != "alerts.push"]
 
 
+def push_before_restart(d):
+    """Move the push's audit time to 3 s before the restart call (outage.json start_called)."""
+    import datetime as _dt
+    w1 = json.loads((d / "outage.json").read_text())["start_called"]
+    iso = _dt.datetime.fromtimestamp(int(w1) - 3, _dt.timezone.utc).isoformat()
+
+    def fn(a):
+        for x in a["entries"]:
+            if x[1] == "alerts.push":
+                x[0] = iso
+    audit_edit(d, fn)
+
+
 def finish_at(d, shift):
     def fn(s):
         for e in s["events"]:
@@ -242,6 +255,13 @@ def between_commit_and_response(L, what):
     rule (POST before the save's response) passes it; the transaction-side rule must not."""
     def fn(d):
         s = S(d, f"{L}.save")
+        if s["t1"] - s["commit_t1"] < 0.002:
+            # the response and the commit's end share a millisecond in this run: make room by moving the response
+            # 10 ms later (a response always follows its commit), so a POST can sit between them
+            def later(v):
+                v["t1"] = round(v["commit_t1"] + 0.010, 4)
+            steps_edit(d, f"{L}.save", later)
+            s = S(d, f"{L}.save")
         at = round(s["commit_t1"] + (s["t1"] - s["commit_t1"]) / 2, 4)
         assert s["commit_t1"] < at < s["t1"], (s["commit_t1"], at, s["t1"])
 
@@ -294,6 +314,7 @@ MUTATIONS = [
     ("G-finish duplicate push", lambda d: audit_edit(d, dup_push), BOTH),
     ("G-finish denied push", lambda d: audit_edit(d, deny_push), BOTH),
     ("G-finish no push", lambda d: audit_edit(d, no_push), BOTH),
+    ("G-finish push before the restart call", push_before_restart, BOTH),
     ("hub back not observed", lambda d: edit(d, "gate.log", lambda t: t.replace("ok: hub back", "hub not back")), BOTH),
     ("foreign CONNECT (fake saw it)", lambda d: stats_edit(d, lambda s: s["hosts"].update({"evil.example:443": 1})), BOTH),
     ("foreign CONNECT (gateway refused)", lambda d: edit(d, "gateway.log", lambda t: t + "x INFO gateway refused: CONNECT evil.example:443\n"), BOTH),
@@ -351,6 +372,7 @@ def run_cases(base, mode, tmp):
     copy_run(base, d)
     rc, res = summarize(d)
     case(f"{mode}: unchanged", rc == 0 and res.startswith("RESULT PASS"), f"rc {rc}; {res[:150]}")
+    shutil.rmtree(d.parent, ignore_errors=True)
     if mode == "dry":  # hubeval re-run on the unchanged steps must give the same rows
         d2 = tmp / "dry-rehub" / base.name
         copy_run(base, d2)
@@ -358,6 +380,7 @@ def run_cases(base, mode, tmp):
         same = (d2 / "hub" / "summary.txt").read_text() == (base / "hub" / "summary.txt").read_text()
         rc, res = summarize(d2)
         case("dry: hubeval re-run unchanged", same and rc == 0, f"same rows {same}; rc {rc}; {res[:110]}")
+        shutil.rmtree(d2.parent, ignore_errors=True)
     for i, (name, fn, modes) in enumerate(MUTATIONS):
         if mode not in modes:
             continue
@@ -367,6 +390,7 @@ def run_cases(base, mode, tmp):
             fn(d)
         except Exception as exc:  # noqa: BLE001 - a mutation that can't apply is a broken case, not a pass
             case(f"{mode}: {name}", False, f"mutation failed: {type(exc).__name__}: {exc}"[:150])
+            shutil.rmtree(d.parent, ignore_errors=True)
             continue
         rc, res = summarize(d)
         want = 2 if name == "unknown mode" else 1
@@ -378,6 +402,7 @@ def run_cases(base, mode, tmp):
             others = [l.split()[0] for l in hs.splitlines() if re.match(r"\S+\s+FAIL ", l)]
             res = f"{row} FAIL {row_fail} (failed rows {others}); " + res
         case(f"{mode}: {name}", rc == want and "RESULT FAIL" in res and row_fail, f"rc {rc}; {res[:190]}")
+        shutil.rmtree(d.parent, ignore_errors=True)  # one copy at a time: a run is ~70 MB, builder's disk is small
 
 
 LOCK = "/tmp/bdh-smarthq-gates.lock"

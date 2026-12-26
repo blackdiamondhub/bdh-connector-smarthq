@@ -233,10 +233,15 @@ if MODE == "recorded":
 else:
     gate("G-outage", True if in_win else False, outage_detail + " (dry: the finish must fall inside the window)")
 pushes = [(c, ok) for c, op, ok in entries if op == "alerts.push"]
-after_ok = [c for c, ok in pushes if ok and back and at(c) >= back - 1]
-gate("G-finish", back is not None and len(after_ok) == 1 and len(pushes) == 1,
-     f"hub stopped {hms(stopped)}, back {hms(back)}; alerts.push entries "
-     f"{pushes or 'none'} (needs exactly one, allowed, after the hub is back); app log: "
+# The lower bound is the hub's restart (outage.json start_called): the hub can only accept a push once it is
+# running again. The gate log's "ok: hub back" is the harness's health poll, which can lag the hub's real
+# recovery by seconds (the connector's retry may land first), so it is only required to exist. The audit
+# timestamps have whole seconds, so start_called is floored. No outage.json, no lower bound: FAIL.
+after_ok = [c for c, ok in pushes if ok and win_ok and at(c) >= int(w1)]
+gate("G-finish", back is not None and win_ok and len(after_ok) == 1 and len(pushes) == 1,
+     f"hub stopped {hms(stopped)}, restart called {hms(w1) if win_ok else 'unknown'}, back (health poll) "
+     f"{hms(back)}; alerts.push entries {pushes or 'none'} (needs exactly one, allowed, at or after the restart, "
+     f"and the hub seen back); app log: "
      f"{[l for l in app_log.splitlines() if 'queue entry' in l or 'finish' in l][:4]}")
 
 # Secret hygiene: the fake's fixed test secrets must appear in no log.
