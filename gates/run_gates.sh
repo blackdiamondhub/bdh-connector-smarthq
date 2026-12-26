@@ -248,7 +248,7 @@ ts "hosts the fake saw: $(stat "['hosts']")"
 
 ts "== phase 2: ordinary sign-in (new credentials), discovery"
 ts "the connector may POST the password again only 600 s after phase 1 (PASSWORD_GAP_S); waiting it out"
-ctl "/callback?mode=ok"
+ctl "/callback?mode=recorded"
 hub_py creds
 waitfor 780 "3 machines proposed (after the connector's 10-min gap between password POSTs)" sh -c "{ echo 'PHASE=\"found\"'; cat $here/admit.py; } | docker exec -i bdh-e2e-hub /app/.venv/bin/python manage.py shell 2>/dev/null | grep -q 'Home Washer Dryer.*BDL Left\|BDL Left.*Home Washer Dryer' && { echo 'PHASE=\"found\"'; cat $here/admit.py; } | docker exec -i bdh-e2e-hub /app/.venv/bin/python manage.py shell 2>/dev/null | grep -q 'BDL Right'" || true
 hub_py found

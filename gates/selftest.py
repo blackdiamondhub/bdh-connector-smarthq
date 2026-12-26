@@ -299,6 +299,19 @@ def l1_auto(d):
     steps_edit(d, "F8.fake", fn)
 
 
+def f8_echo(d):
+    """b3: the dry Verify gate must see GE's recorded state-less 302, not a callback carrying our state."""
+    def fn(v):
+        for e in v:
+            if e["what"].startswith("callback "):
+                e["what"] = "callback echo keys=code,expires_in,state"
+    steps_edit(d, "F8.fake", fn)
+
+
+def f8_no_callback(d):
+    steps_edit(d, "F8.fake", lambda v: v.__setitem__(slice(None), [e for e in v if not e["what"].startswith("callback ")]))
+
+
 BOTH, REC, DRY = ("dry", "recorded"), ("recorded",), ("dry",)
 MUTATIONS = [
     ("unknown mode", lambda d: (d / "mode.txt").write_text("bogus\n"), BOTH),
@@ -364,6 +377,8 @@ MUTATIONS = [
     ("L1 no blocked vault wait", hubmut("lock-overlap", lambda d: steps_edit(d, "L1.watch", lambda v: v.update(waits={}))), DRY),
     ("L1 stall auto-released", hubmut("lock-overlap", l1_auto), DRY),
     ("L1 B not held", hubmut("lock-overlap", lambda d: steps_edit(d, "L1.race", lambda v: v.update(held=False))), DRY),
+    ("F8 Verify answered with the echoed state", hubmut("mfa-goodcode", f8_echo), DRY),
+    ("F8 Verify answered with no callback noted", hubmut("mfa-goodcode", f8_no_callback), DRY),
 ]
 
 

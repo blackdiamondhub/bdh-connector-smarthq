@@ -123,6 +123,16 @@ class Vault:
         return _vault.set(name, value, app=APP, rev=rev, cred_rev=cred_rev)
 
 
+_LOCK_RE = re.compile(r"[a-z_]+|status \d{3}|A [A-Za-z]+")
+
+
+def _lock_reason(locked):
+    """An attempt's lock reason for a log line: the guard's fixed reasons only, else "other"."""
+    if not locked:
+        return "-"
+    return locked if _LOCK_RE.fullmatch(locked) else "other"
+
+
 def mask_email(email):
     """``s•••@gmail.com`` (ux.md §3)."""
     local, at, domain = (email or "").partition("@")
@@ -166,6 +176,10 @@ async def password_login(session, permits, email, password, region=REGION):
             code = await _handle_response(session, resp)
         except GeAuthMfaRequiredError:
             return GeLoginResult(mfa_required=True)
+        if not permits.bound_code(code):
+            # The library's walk produced a code that isn't the one the guard passed on the latest reply.
+            permits.lock("callback")
+            raise guard.Refused("callback", "POST", guard.ACCOUNTS[1], "/oauth2/g_authenticate", detail="unbound")
     return GeLoginResult(token=await async_exchange_authorization_code(session, code))
 
 
@@ -1284,7 +1298,8 @@ class Account:
             return False
         if exc.reason == "callback":
             # GE's redirect carried a code or error that isn't our callback with our state (§1.7.2).
-            log.warning("sign-in refused: the OAuth callback didn't match this attempt")
+            log.warning("sign-in refused: the OAuth callback didn't match this attempt (%s; keys %s)",
+                        exc.detail or "-", ",".join(exc.keys) or "-")
             if by_tap:
                 self._enter("refused", by_tap=True)
             else:
@@ -1740,9 +1755,12 @@ class Account:
                     location = resp.headers.get("Location", "")
         except guard.Refused as exc:
             if exc.reason == "callback":
+                log.warning("verify rejected: callback_refused (%s; keys %s)", exc.detail or "-",
+                            ",".join(exc.keys) or "-")
                 await self._drop_attempt()  # the try stays debited; this attempt can't be finished
                 self._set(last_error="")
                 return ap.AccountResult("rejected")
+            log.info("verify stale: guard refused (%s)", exc.reason)
             return ap.AccountResult("stale")
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             self._set(last_error="no_answer")
@@ -1757,7 +1775,7 @@ class Account:
             self._enter("mfa_locked", by_tap=True)
             return ap.AccountResult("locked")
         if location is not None:
-            if self._finish_from(location, att, oauth_paths=None):
+            if self._finish_from(location, att, oauth_paths=None, tag="C", step="verify"):
                 return ap.AccountResult("finishing")   # a callback or a hop: the exchange runs after the hook
             await self._drop_attempt()
             self._set(last_error="")
@@ -1771,6 +1789,8 @@ class Account:
             err = "expired" if p.code_form.get("expired") else "wrong_code"
             self._enter("needs_mfa", reason=reason, by_tap=True, last_error=err)
             return ap.AccountResult(err)
+        log.warning("verify rejected: unexpected_reply (status %s, after %s, lock %s)", status,
+                    p.after_c or "-", _lock_reason(p.locked))
         await self._drop_attempt()
         return ap.AccountResult("rejected")
 
@@ -1797,8 +1817,11 @@ class Account:
                 status, location = resp.status, resp.headers.get("Location")
         except guard.Refused as exc:
             if exc.reason == "callback":
+                log.warning("accept rejected: callback_refused (%s; keys %s)", exc.detail or "-",
+                            ",".join(exc.keys) or "-")
                 await self._drop_attempt()
                 return ap.AccountResult("rejected")
+            log.info("accept stale: guard refused (%s)", exc.reason)
             return ap.AccountResult("stale")
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return ap.AccountResult("no_answer")
@@ -1806,30 +1829,41 @@ class Account:
             # The consent/terms step hands back to our callback (validated: accepted), or to /oauth2/auth on
             # GE's accounts host, a hop whose walk hasn't validated a callback or a form yet (review round 2,
             # item 4): pending ("finishing") until the walk ends on our callback or on a form tapped separately.
-            how = self._finish_from(location, att, oauth_paths=("/oauth2/auth",))
+            how = self._finish_from(location, att, oauth_paths=("/oauth2/auth",), tag="accept", step="accept")
             if how == "callback":
                 return ap.AccountResult("accepted")
             if how == "hop":
                 return ap.AccountResult("finishing")
+        else:
+            log.warning("accept rejected: unexpected_reply (status %s)", status)
         await self._drop_attempt()
         return ap.AccountResult("rejected")
 
-    def _finish_from(self, location, att, oauth_paths):
-        """C's or the accept POST's redirect: our callback with our state → exchange its code; a hop on GE's
-        accounts host → walk it later; anything else → False (the caller rejects). ``"callback"`` or ``"hop"``
-        when a finish was started."""
-        verdict, auth_code = guard.callback(location, att.permits.oauth_state)
-        if verdict == "ok":
-            self._finish_later(auth_code=auth_code, session_att=att)
+    def _finish_from(self, location, att, oauth_paths, tag, step):
+        """C's or the accept POST's redirect: our callback with our state (or, on the direct reply the guard
+        bound to this very request, none: b3 ruling 1) → exchange its code; a hop on GE's accounts host →
+        walk it later; anything else → False (the caller rejects). ``"callback"`` or ``"hop"`` when a finish
+        was started."""
+        v = guard.classify(location, att.permits.oauth_state, stateless_ok=att.permits.claim_direct(tag, location))
+        if v.verdict == "ok":
+            self._finish_later(auth_code=v.code, session_att=att)
             return "callback"
-        if verdict != "none":
+        if v.verdict != "none":
+            log.warning("%s rejected: callback_not_accepted (%s; keys %s)", step, v.reason, ",".join(v.keys) or "-")
             return False
-        target = URL(ACC + "/").join(URL(location))
+        try:
+            target = URL(ACC + "/").join(URL(location))
+        except (ValueError, TypeError):
+            log.warning("%s rejected: redirect_not_accepted (unparsable)", step)
+            return False
         if guard.authority(target) != guard.ACCOUNTS:
+            log.warning("%s rejected: redirect_not_accepted (off the accounts host)", step)
             return False
         if oauth_paths is None and not target.path.startswith("/oauth2/"):
+            log.warning("%s rejected: redirect_not_accepted (path outside /oauth2/)", step)
             return False
         if oauth_paths is not None and target.path not in oauth_paths:
+            log.warning("%s rejected: redirect_not_accepted (path not allowed here)", step)
             return False
         self._finish_later(location=str(target), session_att=att)
         return "hop"
@@ -1894,6 +1928,9 @@ class Account:
                     async with att.session.get(location, allow_redirects=False,
                                                timeout=aiohttp.ClientTimeout(total=EXCHANGE_TIMEOUT_S)) as resp:
                         auth_code = await _handle_response(att.session, resp)
+                    if not att.permits.bound_code(auth_code):
+                        att.permits.lock("callback")
+                        raise guard.Refused("callback", "GET", guard.ACCOUNTS[1], "/oauth2/auth", detail="unbound")
                 tok = await asyncio.wait_for(async_exchange_authorization_code(att.session, auth_code),
                                              EXCHANGE_TIMEOUT_S)
                 self._hold_access(tok)
@@ -1904,6 +1941,9 @@ class Account:
                     if kept:
                         self.attempt = att
                     return None, True
+                if exc.reason == "callback":
+                    log.warning("finish rejected: callback_refused on a followed hop (%s; keys %s)",
+                                exc.detail or "-", ",".join(exc.keys) or "-")
                 return None, False
             except GeAuthFailedError:
                 return None, False

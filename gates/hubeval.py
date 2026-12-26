@@ -319,6 +319,9 @@ row("accept-pushes", "§1.7.4/§1.3 one sign-in push per state entry not caused 
 
 
 # -- F. MFA
+RECORDED_CB = "callback recorded keys=code,expires_in"
+
+
 def ge_calls(label):
     return [e["what"] for e in S(label) if e["what"].startswith(("POST /account", "GET /account", "password_post",
                                                                   "POST /oauth2/terms"))]
@@ -349,7 +352,7 @@ def f5_ok():
     c = committed(S("F5.save"))
     b = [e for e in S("F5.fake") if e["what"].endswith("sendtotp/process")]
     after = [e["what"] for e in S("F5.fake_all") if c and e["at"] > c[1] and e["what"] in ge_calls("F5.fake_all")]
-    return (race("F5")[0] and S("F5.tap")["outcome"] == "sent" and calls.count("password_post callback=ok") == 1
+    return (race("F5")[0] and S("F5.tap")["outcome"] == "sent" and calls.count("password_post callback=recorded") == 1
             and calls.count("GET /account/active/security/verify/options") == 1
             and calls.count("POST /account/active/security/verify/sendtotp") == 1 and len(b) == 1
             and c is not None and b[0]["at"] < c[0] and S("F5.p")["password_posts"] == S("F5.p")["before"]
@@ -371,11 +374,14 @@ row("mfa-stalledverify", "§1.8.6 Verify stalled past the hub's timeout: no_answ
 row("mfa-wrongcode", "§1.8.6 wrong code (spaces, CRLF): wrong_code; the reply never carries it",
     lambda: S("F7.tap")["outcome"] == "wrong_code" and not S("F7.tap")["reply_has_wrong_code"],
     lambda: f"{S('F7.tap')['outcome']}, in reply {S('F7.tap')['reply_has_wrong_code']}")
-row("mfa-goodcode", "§1.8.6 right code: finishing, then signed in (ok); one verify POST",
+row("mfa-goodcode", "§1.8.6 right code: finishing, then signed in (ok); one verify POST, answered with GE's recorded "
+    "callback (a direct 302, code + expires_in, no state: the live M6 shape, issue #7)",
     lambda: S("F8.tap")["outcome"] in ("finishing", "accepted") and S("F8.ok.done")["ok"]
     and ge_calls("F8.fake").count("POST /account/active/security/verify/totpcode/process") == 1
+    and [e["what"] for e in S("F8.fake") if e["what"].startswith("callback ")] == [RECORDED_CB]
     and not S("F8.tap")["reply_has_good_code"],
-    lambda: f"{S('F8.tap')['outcome']} -> {S('F8.ok.done')['last'].get('state')}; GE calls {ge_calls('F8.fake')}")
+    lambda: f"{S('F8.tap')['outcome']} -> {S('F8.ok.done')['last'].get('state')}; GE calls {ge_calls('F8.fake')}; "
+            f"callbacks {[e['what'] for e in S('F8.fake') if e['what'].startswith('callback ')]}")
 row("mfa-pushes", "§1.8.6/§1.3 one signed_out push for the revoked token; none for the new password (mfa_reason "
     "first) or any tap; each push sent once; tap audit carries the admin, never a challenge or code",
     lambda: len(pushes("F.ntfy", SIGNED_OUT_BODY)[0]) == 1 == len(pushes("F.ntfy", "")[1])

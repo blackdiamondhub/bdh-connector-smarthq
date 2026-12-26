@@ -587,6 +587,9 @@ class AcceptHopTests(Base):
 
     async def at_terms(self):
         self.fake.mfa, self.fake.terms = False, True
+        # The terms hop ends on the callback through a followed /oauth2/auth hop, where only a callback with our
+        # state is taken (b3 ruling 1; the recorded state-less shape there is CallbackTests' refusal case).
+        self.fake.callback = "echo"
         a = self.account()
         await a.start()
         self.assertEqual(a.state(), "needs_terms")
@@ -633,46 +636,134 @@ class AcceptHopTests(Base):
 
 
 class CallbackTests(Base):
-    """Item 1: the OAuth callback must be our own redirect URI with the state we sent (§1.7.2)."""
+    """Item 1 and b3 (issue #7): the OAuth callback must be our own redirect URI with the state we sent, or,
+    on the direct reply to this attempt's own Verify/Accept/password POST only, GE's recorded state-less
+    shape (code, expires_in). Every rejected callback: zero token exchanges, zero vault writes."""
+
+    BAD_MODES = ("foreign", "wrong_state", "empty_state", "error", "duplicate_code", "duplicate_state",
+                 "unknown_key", "empty_code", "fragment", "port", "userinfo", "malformed")
 
     def token_posts(self):
         return len(self.fake.posts("/oauth2/token"))
 
+    def assert_nothing_taken(self):
+        self.assertEqual(self.token_posts(), 0, "no exchange for a callback we can't tie to us")
+        self.assertEqual(self.vault.writes, [], "no vault write for a rejected callback")
+        self.assertEqual(self.tokens, [])
+
+    def rejected_lines(self, step):
+        return [ln for ln in self.cap.lines if ln.startswith(step + " rejected:")
+                or ("didn't match this attempt" in ln and step == "walk")]
+
     async def test_walk_refuses_a_foreign_or_unmatched_callback(self):
-        for mode in ("foreign", "no_state", "wrong_state", "error"):
+        for mode in self.BAD_MODES:
             with self.subTest(mode=mode):
                 self.fake.mfa, self.fake.callback = False, mode
                 self.store = Store(os.path.join(self.tmp, mode + ".json"))
                 a = self.account()
                 await a.start()
-                self.assertEqual(self.token_posts(), 0, "no exchange for a callback we can't tie to us")
+                self.assert_nothing_taken()
                 self.assertEqual(a.state(), "refused")
-                self.assertEqual(self.tokens, [])
                 self.assertTrue(self.store.data["holds"].get("backoff"), "the automatic path backs off")
+        self.assertEqual(len(self.rejected_lines("walk")), len(self.BAD_MODES), "one fixed-reason line each")
 
-    async def test_walk_accepts_our_callback(self):
-        self.fake.mfa = False
-        a = self.account()
-        await a.start()
+    async def test_walk_accepts_our_callback_echoed_or_recorded(self):
+        for mode in ("recorded", "echo"):
+            with self.subTest(mode=mode):
+                self.fake.mfa, self.fake.callback = False, mode
+                self.store = Store(os.path.join(self.tmp, mode + ".json"))
+                n = self.token_posts()
+                a = self.account()
+                await a.start()
+                self.assertEqual(a.state(), "ok")
+                self.assertEqual(self.token_posts(), n + 1)
+                self.assertTrue(self.fake.state, "the authorize request still carries a fresh state")
+
+    async def test_code_post_takes_the_recorded_stateless_callback(self):
+        """The live 08:10 Verify (M6): GE's real C reply, a direct 302 with code + expires_in, no state."""
+        a = await self.mfa_ready()
+        self.assertEqual((await self.tap(a, "mfa_send")).outcome, "sent")
+        self.assertEqual(self.fake.callback, "recorded", "the fake's default is the recorded shape")
+        res = await self.tap(a, "mfa_verify", code=fg.GOOD)
+        self.assertEqual(res.outcome, "finishing")
+        await self.finished(a)
         self.assertEqual(a.state(), "ok")
         self.assertEqual(self.token_posts(), 1)
-        self.assertTrue(self.fake.state, "the authorize request carries a state")
+        self.assertEqual(len(self.vault.writes), 1)
+
+    async def test_code_post_takes_an_echoed_state(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.fake.callback = "echo"
+        self.assertEqual((await self.tap(a, "mfa_verify", code=fg.GOOD)).outcome, "finishing")
+        await self.finished(a)
+        self.assertEqual((a.state(), self.token_posts()), ("ok", 1))
 
     async def test_code_post_refuses_a_rejected_callback(self):
-        for mode in ("foreign", "no_state", "wrong_state"):
+        for mode in self.BAD_MODES:
             with self.subTest(mode=mode):
                 self.store = Store(os.path.join(self.tmp, mode + ".json"))
-                self.fake.callback = "ok"
+                self.fake.callback = "recorded"
                 a = await self.mfa_ready()
                 self.assertEqual((await self.tap(a, "mfa_send")).outcome, "sent")
                 self.fake.callback = mode
                 res = await self.tap(a, "mfa_verify", code=fg.GOOD)
                 self.assertEqual(res.outcome, "rejected")
                 await self.finished(a)
-                self.assertEqual(self.token_posts(), 0)
+                self.assert_nothing_taken()
                 self.assertIsNone(a.attempt, "the attempt is dropped; nothing can finish it")
                 self.assertEqual(a._episode()["codes"], 1, "the try stays debited")
                 self.assertNotEqual(a.state(), "finishing")
+        lines = self.rejected_lines("verify")
+        self.assertEqual(len(lines), len(self.BAD_MODES), "one fixed-reason line per rejected Verify")
+        for ln in lines:
+            self.assertRegex(ln, r"^verify rejected: callback_refused \([a-z_]+; keys [a-z_,-]+\)$")
+
+    async def test_a_stateless_callback_on_a_followed_hop_is_refused(self):
+        """Terms accepted → GE hops through /oauth2/auth → the callback: a followed hop, so a state-less
+        callback there is refused (b3 ruling 1); the echoed state still finishes."""
+        self.fake.mfa, self.fake.terms = False, True
+        a = self.account()
+        await a.start()
+        self.assertEqual(a.state(), "needs_terms")
+        res = await self.tap(a, "accept", challenge=a.account_state("c1").challenge)
+        self.assertEqual(res.outcome, "finishing")
+        await self.finished(a)
+        self.assert_nothing_taken()
+        self.assertNotIn(a.state(), ("ok", "finishing"))
+        self.assertTrue(any(ln.startswith("finish rejected: callback_refused on a followed hop (no_state;")
+                            for ln in self.cap.lines))
+
+    async def test_a_stateless_callback_on_the_direct_accept_reply_is_taken(self):
+        """Consent tapped → POST /oauth2/code → 302 straight to the callback: the direct reply to the request
+        that consumed the accept permit."""
+        self.fake.mfa, self.fake.terms, self.fake.after_terms = False, True, "consent"
+        self.fake.callback = "echo"   # the terms hop itself must carry our state to reach the consent page
+        a = self.account()
+        await a.start()
+        await self.tap(a, "accept", challenge=a.account_state("c1").challenge)
+        await self.finished(a)
+        self.assertEqual(a.state(), "needs_consent")
+        self.fake.callback = "recorded"
+        res = await self.tap(a, "accept", challenge=a.account_state("c1").challenge)
+        self.assertEqual(res.outcome, "accepted")
+        await self.finished(a)
+        self.assertEqual((a.state(), self.token_posts()), ("ok", 1))
+
+    async def test_a_wrong_state_on_the_direct_accept_reply_is_refused(self):
+        self.fake.mfa, self.fake.terms, self.fake.after_terms = False, True, "consent"
+        self.fake.callback = "echo"
+        a = self.account()
+        await a.start()
+        await self.tap(a, "accept", challenge=a.account_state("c1").challenge)
+        await self.finished(a)
+        self.fake.callback = "wrong_state"
+        res = await self.tap(a, "accept", challenge=a.account_state("c1").challenge)
+        self.assertEqual(res.outcome, "rejected")
+        await self.finished(a)
+        self.assert_nothing_taken()
+        self.assertTrue(any(ln.startswith("accept rejected: callback_refused (wrong_state;")
+                            for ln in self.cap.lines))
 
     async def test_credentials_saved_again_before_the_exchange(self):
         a = await self.mfa_ready()
@@ -1814,7 +1905,7 @@ class CredsTests(Base):
         self.forget_passwords()
         await a.poll()
         self.assertEqual(len(self.signins()), 1, "the backoff holds")
-        self.fake.callback = "ok"
+        self.fake.callback = "recorded"
         self.store.commit(lambda d: d["holds"].pop("backoff", None))
         await a.poll()
         self.assertEqual(len(self.signins()), 2)
