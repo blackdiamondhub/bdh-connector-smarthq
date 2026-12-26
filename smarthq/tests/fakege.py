@@ -1,12 +1,15 @@
 """A fake GE accounts server on localhost (TLS, the real host names) and a fake hub vault, for the sign-in
 tests. Ported from the M0 probe's FakeGE (pages shaped like the ones recorded in M0a′/M0b)."""
 import asyncio
+import contextlib
 import datetime
 import ipaddress
 import os
 import socket
 import ssl
 import tempfile
+import threading
+import time
 from urllib.parse import parse_qsl
 
 from aiohttp import web
@@ -243,8 +246,35 @@ class FakeVault:
         self.fail_reads = 0
         self.fail_records = 0   # session-record reads that fail (the hub busy)
         self.between_reads = None
+        # The hub's install-row lock (broker/rpc.py _while_installed): every vault RPC takes it, and a tap
+        # holds it while its hook runs. None: no row lock modelled.
+        self.row = None
+        self.row_timeout = 6.0
+        self.row_waits = []     # (rpc, seconds waited) for each RPC that found the row held
+        self.waiting = threading.Event()
+
+    @contextlib.contextmanager
+    def _row(self, rpc):
+        if self.row is None:
+            yield
+            return
+        t0 = time.monotonic()
+        if not self.row.acquire(blocking=False):
+            self.waiting.set()
+            got = self.row.acquire(timeout=self.row_timeout)
+            self.row_waits.append((rpc, time.monotonic() - t0))
+            if not got:
+                raise OSError("install row lock timeout")
+        try:
+            yield
+        finally:
+            self.row.release()
 
     def creds(self):
+        with self._row("creds"):
+            return self._creds()
+
+    def _creds(self):
         """The hub's two reads (password record, email setting) through the connector's consistency rule;
         ``between_reads`` runs after each email read, so a test can land a Settings save there."""
         if not self.fenced:
@@ -271,6 +301,10 @@ class FakeVault:
         self.cred_rev = f"c{self.saves + 1}"
 
     def record(self, name):
+        with self._row("record"):
+            return self._record(name)
+
+    def _record(self, name):
         if not self.fenced:
             raise _vault.Unsupported("old hub")
         if self.fail_records:
@@ -279,6 +313,10 @@ class FakeVault:
         return Record(self.data.get(name), self.revs.get(name), self.cred_rev)
 
     def write(self, name, value, rev, cred_rev):
+        with self._row("write"):
+            return self._write(name, value, rev, cred_rev)
+
+    def _write(self, name, value, rev, cred_rev):
         if not self.fenced:
             raise _vault.Unsupported("old hub")
         self.writes.append((name, rev, cred_rev))

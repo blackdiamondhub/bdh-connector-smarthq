@@ -65,6 +65,18 @@ SAVE_LOST_GIVE_UP_S = 3600  # save_lost: how long the background writer keeps tr
 # save_lost on the wire (ux.md v5.12, review r4 item 2): SDK 0.68.0 has no save_lost code, so it is needs_mfa +
 # mfa_reason signed_out + this last_error, with no challenge. Ordinary signed_out has an empty last_error.
 SAVE_LOST_ERROR = "save_failed"
+TAP_VAULT_WAIT_S = 2       # a tap waits this long behind a lock holder's vault RPC, then answers error (r11 item 1)
+TAP_LOCK_TICK_S = 0.05
+# The time fence (review r13 item 1, #592 ruling 8080911406). A fenced secrets.set the SDK gave up on can still
+# commit later: the hub runs it in a daphne worker thread that a client disconnect doesn't stop
+# (broker/views.py:110), its transaction waits on the install-row lock with no timeout
+# (broker/rpc.py:168-169, 283-291) and the default database has no statement_timeout or lock_timeout
+# (BlackDiamondHub/settings.py:271-282; the pool's 10 s timeout, :267, bounds only getting a connection).
+# So the hub has no hard limit and this is the conservative bound: a vault read shows a token write as absent
+# only if the read started at least this long after that write was sent. Persisted as account["write_fence"]
+# (wall time) before each write, so it also covers a write in flight when the process died.
+WRITE_FENCE_S = 120
+SETTLE_WAIT_S = 60         # after the fence, a password sign-in waits for the next poll's vault read (r15)
 
 PUSHED = {"bad_credentials", "needs_terms", "needs_consent", "mfa_unsupported", "refused"}
 NO_AUTO = {"needs_mfa", "mfa_locked", "bad_credentials", "mfa_unsupported"}
@@ -197,13 +209,21 @@ class Account:
         self.step = 0                       # bumped by every tap: a tap consumes every challenge of its step
         self.finish_task = None
         self.finish_id = None
+        self.inherited_marker = False       # the pending marker predates this process (a restart): R11-1 push
+        self.vault_busy = 0                 # a vault RPC made while holding the lock is in flight (review r11)
+        self._last_write_unknown = False    # the last token write failed in transit (it may have landed)
+        # Some token write made while the pending marker was on disk failed in transit, so it may have landed
+        # (review r12): from then on only the vault (recovery) may clear that marker; a later refusal or an
+        # unreadable check settles only the later write.
+        self._marker_maybe_landed = False
         self.unavailable = False
         self.last_expiry_signin = None      # §1.7.2: one fresh attempt per 10 min after an expired tap
         self.tasks = set()
         self.started = False                # the first credential read succeeded
         self.retry_auto = False             # the last automatic sign-in failed transiently: retry when due
         self.retry_reason, self.retry_allow = None, None   # the deferred automatic sign-in's reason and states
-        self.retry_resume = None            # "resume" | "pending": a session-record read failed; read it again
+        self.retry_resume = None            # "resume" or ("resume", reason): read the session record again
+        #                                     (a failed read, or a write fence still open: review r14 item 1)
         self.signin_unsaved = None          # (token, cred_rev, cred_gen): an automatic sign-in's unsaved token
         self.session_access = None          # (refresh, access, expiry) from GE's last grant: memory only
         self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
@@ -222,9 +242,11 @@ class Account:
     def acct(self):
         return self.store.data["account"]
 
-    def _set(self, **kw):
+    def _set(self, also=None, **kw):
         def mut(d):
             d["account"].update(kw)
+            if also is not None:
+                also(d)
         self.store.commit(mut)
 
     def _episode(self):
@@ -243,10 +265,14 @@ class Account:
             return None
         return self.acct.get("epoch") or None
 
-    def _enter(self, state, *, reason="", by_tap=False, last_error="", retry_at=None, extra=None):
+    def _enter(self, state, *, reason="", by_tap=False, last_error="", retry_at=None, extra=None, also=None):
         """Enter a state. A state entered without a tap is a new occurrence and pushes once (§1.3, §4.1.3);
         one an admin's tap caused keeps the current occurrence and sends nothing. ``extra``: more account
-        fields that must land in the same write (review r6 item 1)."""
+        fields that must land in the same write (review r6 item 1); ``also``: other store changes for that
+        write. Entering ok retires every MFA challenge and attempt (review r11 item 4): a tap drawn before it
+        is stale and reaches nothing."""
+        if state == "ok":
+            self._retire_mfa()
         cur = self.acct
         new_occ = not by_tap and (cur.get("state") != state or cur.get("mfa_reason", "") != reason)
         occ = _rand.token_hex(8) if new_occ else cur.get("occurrence_id") or _rand.token_hex(8)
@@ -255,9 +281,88 @@ class Account:
         fields = dict(extra or {})
         if intent is not None:
             fields["push"] = intent
-        self._set(state=state, mfa_reason=reason, last_error=last_error, retry_at=retry_at, occurrence_id=occ,
-                  **fields)
+        self._set(also=also, state=state, mfa_reason=reason, last_error=last_error, retry_at=retry_at,
+                  occurrence_id=occ, **fields)
         self._fire(intent)
+
+    def _retire_mfa(self):
+        self._drop_challenges()
+        att, self.attempt = self.attempt, None
+        if att is not None:
+            self._spawn(att.close())
+
+    def _commit_ok(self, rev, *, by_tap=True):
+        """ok on a saved token, in one write with its record rev, the pending marker's removal, the backoff
+        reset and a new episode (review r11 item 3): a restart at any write either still finds the marker (and
+        reconciles it) or finds ok."""
+        def also(d):
+            d["pending"] = None
+            d["backoff_step"] = 0
+            d["holds"].pop("backoff", None)
+            self._new_episode(d)
+        self._marker_maybe_landed = False
+        self._enter("ok", by_tap=by_tap, extra={"rev": rev, "lost_rev": None}, also=also)
+
+    def _marker_clear(self, fp):
+        """The store change that removes this finish's pending marker, for the caller to commit with its
+        outcome, or None when it must stay (review r12): it is another finish's (or already gone), or a write
+        made under it failed in transit and so may have landed. Only the vault (recovery) settles that."""
+        if self._marker_maybe_landed:
+            return None
+        if (self.store.data.get("pending") or {}).get("fp") != fp:
+            return None
+
+        def clear(d):
+            if (d.get("pending") or {}).get("fp") == fp:
+                d["pending"] = None
+        return clear
+
+    # -- the vault and the tap lock (review r11 item 1) ---------------------------------------------------
+    # Every vault RPC takes the hub's install-row lock, and a tap holds that row lock while its hook waits for
+    # this account's lock. A vault RPC made under the account lock while a tap waits would stall both until
+    # the hub's tap timeout. Reads that decide nothing yet (the poll's credential read) run outside the lock;
+    # every other vault RPC under it goes through _vcall, and a tap never waits behind one (_tap_lock).
+    async def _vcall(self, fn, *args):
+        self.vault_busy += 1
+        try:
+            return await asyncio.to_thread(fn, *args)
+        finally:
+            self.vault_busy -= 1
+
+    async def _tap_lock(self, mono_deadline):
+        """Take the account lock for a tap: "ok" (held), "stale" (the hub's deadline came first) or "error"
+        (the holder is in a vault RPC that the hub's row lock, held for this very tap, keeps waiting: nothing
+        was sent, and giving up frees the row)."""
+        loop = asyncio.get_running_loop()
+        acq = asyncio.ensure_future(self.lock.acquire())
+        busy_since, why = None, "stale"
+        try:
+            while True:
+                done, _ = await asyncio.wait({acq}, timeout=TAP_LOCK_TICK_S)
+                if done:
+                    return "ok"
+                if self.mono() >= mono_deadline - 1:
+                    break
+                if self.vault_busy:
+                    busy_since = busy_since if busy_since is not None else loop.time()
+                    if loop.time() - busy_since >= TAP_VAULT_WAIT_S:
+                        why = "error"
+                        break
+                else:
+                    busy_since = None
+        except BaseException:
+            await self._unacquire(acq)
+            raise
+        await self._unacquire(acq)
+        return why
+
+    async def _unacquire(self, acq):
+        acq.cancel()
+        try:
+            await acq
+        except asyncio.CancelledError:
+            return
+        self.lock.release()   # it was granted as the wait ended
 
     # -- push intents (review r6 item 2) -----------------------------------------------------------------
     # Every transition that implies a push writes its intent in the same commit as the state. The outbox
@@ -319,19 +424,30 @@ class Account:
 
     # -- start, polling, credential changes --------------------------------------------------------------
     async def start(self):
-        """Read the credentials, reconcile a pending save, then resume from the vault or run the gate."""
+        """Read the credentials (outside the lock, review r11 item 1), reconcile a pending save, then resume
+        from the vault or run the gate. A failed read still settles a finishing left by the last process
+        (review r11 item 2); the marker is kept for a read that can check it."""
+        try:
+            creds, err = await asyncio.to_thread(self.vault.creds), None
+        except Exception as exc:
+            creds, err = None, exc
         async with self.lock:
-            try:
-                email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
-            except _vault.Unsupported:
+            if self.started or self.unavailable:
+                return   # another start (the worker's or a poll's) got there first
+            if isinstance(err, _vault.Unsupported):
                 self.unavailable = True
                 self.started = True
                 log.warning("hub can't fence token writes; stopped")
                 return
-            except Exception as exc:
-                # The hub was busy or a save was in flight: poll() starts again in 60 s.
-                log.info("credential read failed at start: %s", type(exc).__name__)
+            if self.store.data.get("pending"):
+                self.inherited_marker = True
+            if err is not None:
+                # The hub was busy or a save was in flight: poll() starts again in 60 s. No challenge is issued
+                # until the credentials are read (account_state answers starting while not started).
+                log.info("credential read failed at start: %s", type(err).__name__)
+                await self._settle(creds_checked=False)
                 return
+            email, password, cred_rev = creds
             self.started = True
             self.email, self.password = email, password
             self.cred_mac = self._mac(email, password) if email and password else ""
@@ -346,30 +462,196 @@ class Account:
                 self._enter("starting")
                 return
             if self.store.data.get("pending"):
-                if await self._reconcile_pending(cred_rev):
+                if await self._settle(creds_checked=True) or self._recovery_owed():
                     return
             await self._resume_or_gate(reason=self.acct.get("mfa_reason") or "first")
 
+    def _snap(self):
+        return self.cred_gen, self.acct.get("cred_rev"), self.finish_id
+
     async def poll(self):
         """The 60 s uncached credential read (§1.4): a new ``cred_rev`` is a save. Also the retry point for
-        a start that couldn't read the credentials and for a gated sign-in that failed transiently."""
+        a start that couldn't read the credentials, for a recovery that was deferred and for a gated sign-in
+        that failed transiently.
+
+        The read runs outside the account lock (review r11 item 1: it waits for the hub's install-row lock,
+        which a tap holds while it waits for the account lock). What it read is applied under the lock only if
+        nothing applied credentials or started a finish meanwhile (review r10 item 1); otherwise it is thrown
+        away and the next poll reads again."""
         if self.unavailable:
             return
         if not self.started:
             await self.start()
             return
+        snap = self._snap()
         try:
-            email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
+            creds = await asyncio.to_thread(self.vault.creds)
         except _vault.Unsupported:
             return
         except Exception as exc:
             log.info("credential read failed: %s", type(exc).__name__)
-            return
+            creds = None
         async with self.lock:
+            if self.unavailable:
+                return
+            if creds is None or snap != self._snap():
+                if creds is not None:
+                    log.info("the account moved during the credential read: reading again at the next poll")
+                await self._settle(creds_checked=False)
+                return
+            email, password, cred_rev = creds
             if cred_rev != self.acct.get("cred_rev"):
                 await self._saved(email, password, cred_rev)
-            else:
-                await self._retry_due()
+            if await self._settle(creds_checked=True) or self._recovery_owed():
+                return
+            await self._retry_due()
+
+    # -- recovery: one rule for a restart and for a poll (review r11 items 2, 3) ----------------------------
+    # A pending marker is written before a tapped sign-in's fenced token write and removed in the same commit
+    # as the outcome. Whenever it is on disk with no finish task running (a restart, a finish task that died)
+    # recovery is owed: the vault decides, once the current credentials have been read and applied:
+    #   - the marked write (or a newer one) is there for these credentials → ok, in one commit;
+    #   - it isn't → the marker goes with the outcome, in one commit;
+    #   - the vault can't tell yet (a failed read, the record from another save) → held for the next poll.
+    # While it is owed nothing signs in, no challenge is issued and every tap is stale. "finishing" without a
+    # finish task is always left at once, whether or not recovery can run (the bound: one finish task + one
+    # poll; the start path settles it too). The marker names the record, and so the email and password, not
+    # the save: a same-value save in between doesn't lose a token that landed.
+    def _recovery_owed(self):
+        if not self.store.data.get("pending") or self.tapping:
+            return False
+        if self.finish_task is not None and not self.finish_task.done():
+            return False
+        return self.token is None or self.state() == "finishing"
+
+    async def _settle(self, creds_checked):
+        """Recovery, when owed and the credentials are checked; then finishing without a finish task is left.
+        True when the account's state was settled here."""
+        if self.tapping or (self.finish_task is not None and not self.finish_task.done()):
+            return False
+        if creds_checked and self._recovery_owed():
+            if await self._recover() in ("ok", "failed"):
+                return True
+        if self.state() != "finishing":
+            return False
+        log.info("finishing with no finish task: settling it")
+        self.finish_id = None
+        self.token = None
+        self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
+                    last_error="finish_failed")
+        return True
+
+    async def _marker_verdict(self, marker):
+        """The vault on the pending marker: ("ok", token, rev) when the marked write (or a newer one) is there
+        for these credentials, ("absent", None, 0) when it certainly isn't, ("unknown", None, 0) when the vault
+        can't tell yet (a failed read, a record from another save, a tap or a newer marker in between, or a read
+        that a token write sent before it could still overtake: the time fence, review r13 item 1)."""
+        started = self.wall()
+        try:
+            rec = await self._vcall(self.vault.record, marker["name"])
+        except _vault.Unsupported:
+            self.unavailable = True
+            return "unknown", None, 0
+        except Exception as exc:
+            log.info("session record read failed: %s", type(exc).__name__)
+            return "unknown", None, 0
+        if not self._record_current(rec) or self.tapping or self.store.data.get("pending") != marker:
+            return "unknown", None, 0   # a save landed after these credentials were applied: the next poll
+        token = self._token_from(rec)
+        rev = rec.rev or 0
+        if token and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"])) or rev > marker["rev"]):
+            if self._newer_may_land(started, rev):
+                log.info("a newer token write may still land: the vault is asked again after the write fence")
+                return "unknown", None, 0
+            return "ok", token, rev
+        if self._fenced(started):
+            log.info("a token write may still land: the vault is asked again after the write fence")
+            return "unknown", None, 0
+        return "absent", None, 0
+
+    def _fenced(self, started):
+        """A vault read that started at ``started`` (wall) can't show a token write as absent: a write sent less
+        than WRITE_FENCE_S before it may still commit after it (review r13 item 1)."""
+        return started < (self.acct.get("write_fence") or 0)
+
+    def _fence_write(self, rev):
+        """Before a token write leaves: its latest possible commit and the revision it writes, on disk first (a
+        restart keeps both). The fenced revision is the highest one sent while the fence lasts (review r14 item 1)."""
+        now = self.wall()
+        until = now + WRITE_FENCE_S
+        live = (self.acct.get("write_fence") or 0) > now
+        top = max(rev, self.acct.get("write_fence_rev") or 0) if live else rev
+        if until > (self.acct.get("write_fence") or 0) or top != self.acct.get("write_fence_rev"):
+            self._set(write_fence=until, write_fence_rev=top)
+
+    def _newer_may_land(self, started, rev):
+        """A token write of a revision above ``rev`` may still commit after a vault read (or a decision) that
+        started at ``started`` (wall): a token at ``rev`` isn't final yet and nothing may act as if it were
+        (review r14 item 1)."""
+        if not self._fenced(started):
+            return False
+        return self._unconfirmed_rev() > (rev or 0)
+
+    def _unconfirmed_rev(self):
+        """The highest token revision sent to the vault whose outcome this account hasn't seen yet, else 0: a
+        write whose reply was lost and which no vault read after its fence has settled (review r14 item 1)."""
+        top = self.acct.get("write_fence_rev") or 0
+        return top if top > self._settled_rev() else 0
+
+    def _settled_rev(self):
+        """The newest token revision this account knows the fate of: saved (rev) or refused by GE (dead_rev)."""
+        return max(self.acct.get("rev") or 0, self.acct.get("dead_rev") or 0)
+
+    async def _recover(self):
+        """The pending marker against the vault: "ok", "failed", "deferred" or "dropped" (another account's)."""
+        marker = self.store.data["pending"]
+        if marker.get("name") != self.record_name:
+            # Written for other credentials (the record name pins the email and password): never used.
+            self.store.commit(lambda d: d.__setitem__("pending", None))
+            self.inherited_marker = False
+            self._marker_maybe_landed = False
+            return "dropped"
+        verdict, token, rev = await self._marker_verdict(marker)
+        if verdict == "unknown":
+            return "deferred"
+        if verdict == "ok":
+            log.info("the tapped sign-in's token was saved: laundry alerts resume")
+            self.finish_id = None
+            self.token = token
+            self.expired_out, self.expired_since = False, None
+            self.inherited_marker = False
+            self._commit_ok(rev)
+            if self.on_token is not None:
+                await self.on_token(token)
+            return "ok"
+        self._marker_maybe_landed = False   # the vault answered: nothing of the marker's landed
+        if marker.get("signed_out"):
+            # The writer's give-up already sent this marker's signed_out push (review r13 item 2): the marker
+            # goes, nothing else, before or after a restart.
+            self.token = None
+            self.finish_id = None
+            self.store.commit(lambda d: d.__setitem__("pending", None))
+            self.inherited_marker = False
+            return "failed"
+        if self.inherited_marker:
+            await self._save_failed()   # a restart lost the session (R11-1): one signed_out push
+        else:
+            # The finish task died in this process (or the writer gave up already); a tap caused it, so no
+            # push: back to Send code. A card already on needs_mfa (the finish's own outcome, or the writer's
+            # signed-out card with its push sent) keeps its text.
+            self.token = None
+            self.finish_id = None
+            last = (self.acct.get("last_error") or "") if self.state() == "needs_mfa" else "finish_failed"
+            self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
+                        last_error=last, also=lambda d: d.__setitem__("pending", None))
+        self.inherited_marker = False
+        return "failed"
+
+    def _record_current(self, rec):
+        """The vault record was read under the credentials applied now (its cred_rev, when the hub reports one,
+        is the one this account runs on): a token from it may be used (review r10 item 1)."""
+        rev = getattr(rec, "cred_rev", None)
+        return not rev or rev == (self.acct.get("cred_rev") or "")
 
     async def _retry_due(self):
         """The recovery point, run by every 60 s poll with unchanged credentials (no edit or restart needed,
@@ -382,12 +664,13 @@ class Account:
             await self._retry_signin_save()
             return
         if self.retry_resume is not None and self.token is None and self.cred_mac:
-            what, self.retry_resume = self.retry_resume, None
-            if what == "pending" and self.store.data.get("pending"):
-                if await self._reconcile_pending(self.acct.get("cred_rev") or ""):
-                    return
-            await self._resume_or_gate(reason=self.acct.get("mfa_reason") or "first")
+            held, self.retry_resume = self.retry_resume, None
+            reason = held[1] if isinstance(held, tuple) else self.acct.get("mfa_reason") or "first"
+            await self._resume_or_gate(reason=reason)
             return
+        if self.token is None and self.cred_mac and self._unconfirmed_rev() and not self._fenced(self.wall()):
+            if await self._settle_unconfirmed():
+                return
         if not self.retry_auto or self.token is not None or self.attempt is not None or not self.cred_mac:
             return
         allowed = ("starting", "refused") + tuple(self.retry_allow or ())
@@ -436,6 +719,8 @@ class Account:
     def _reset_for_new_creds(self, cred_rev):
         self.cred_gen += 1
         self.retry_auto = False
+        self.inherited_marker = False
+        self._marker_maybe_landed = False   # the marker below is for the old record (other email/password)
         self.retry_reason = self.retry_allow = self.retry_resume = self.signin_unsaved = None
 
         def mut(d):
@@ -498,8 +783,9 @@ class Account:
             return
         if self.state() in NO_AUTO:
             return
+        started = self.wall()
         try:
-            rec = await asyncio.to_thread(self.vault.record, self.record_name)
+            rec = await self._vcall(self.vault.record, self.record_name)
         except _vault.Unsupported:
             self.unavailable = True
             log.warning("hub can't fence token writes; stopped")
@@ -508,22 +794,78 @@ class Account:
             # The hub was busy: no password sign-in on a failed read (the token may be there); the next
             # poll reads it again (review round 2, item 5).
             log.info("session record read failed: %s", type(exc).__name__)
-            self.retry_resume = "resume"
+            self.retry_resume = ("resume", reason)
+            return
+        if not self._record_current(rec):
+            # The vault's credentials moved after these were applied (review r10 item 1): no token from it and no
+            # sign-in; the next poll applies the new credentials first.
+            log.info("session record from other credentials: waiting for the next poll")
+            self.retry_resume = ("resume", reason)
             return
         token = self._token_from(rec)
+        if not token and self._fenced(started):
+            # A token write sent before this read may still land (review r13): no password sign-in yet.
+            log.info("no saved token yet, but a write may still land: checking again after the write fence")
+            self.retry_resume = ("resume", reason)
+            return
+        if token and self._newer_may_land(started, rec.rev):
+            # An older token while a newer one's write may still land (review r14 item 1: a rotation whose
+            # save was unresolved when the process died). GE has likely retired it, so it isn't used: no grant
+            # and no password sign-in; the next poll reads again.
+            log.info("saved token is older than a write that may still land: checking again after the write fence")
+            self.retry_resume = ("resume", reason)
+            return
+        if self._unconfirmed_rev() and not self._fenced(started):
+            # A read made after the fence of every write sent: what it shows is final. A write it doesn't show
+            # never landed, so it no longer holds back a password sign-in (review r14 item 1).
+            self._set(write_fence_rev=0)
         if token:
             self.token = token
-            self._set(rev=rec.rev or 0)
             if self.state() != "ok":
-                self._enter("ok")
+                self._enter("ok", extra={"rev": rec.rev or 0})
+            else:
+                self._set(rev=rec.rev or 0)
             if self.on_token is not None:
                 await self.on_token(token)
             return
         await self._auto_signin(reason=reason)
 
-    async def _reconcile_lost(self):
+    async def _settle_unconfirmed(self):
+        """Review r15: a token write whose outcome this account never saw (a writer that gave up, a reply lost)
+        and whose fence has passed, read once in the poll. A newer token for these credentials is used (ok, no
+        password sign-in); otherwise the write is settled as never landed and Send code may sign in. Returns True
+        when the poll should stop here (a token was activated, or the vault couldn't tell)."""
+        if self.tapping or (self.finish_task is not None and not self.finish_task.done()):
+            return True
+        started = self.wall()
         try:
-            rec = await asyncio.to_thread(self.vault.record, self.record_name)
+            rec = await self._vcall(self.vault.record, self.record_name)
+        except _vault.Unsupported:
+            self.unavailable = True
+            return True
+        except Exception as exc:
+            log.info("session record read failed: %s", type(exc).__name__)
+            return True   # still busy; the next poll reads again
+        if not self._record_current(rec) or self._fenced(started) or self.token is not None:
+            return True   # another save, a new write sent meanwhile, or a token found by another path
+        token = self._token_from(rec)
+        rev = rec.rev or 0
+        if token and rev > self._settled_rev():
+            log.info("the token was saved after all: laundry alerts resume")
+            self.token = token
+            self._commit_ok(rev, by_tap=False)
+            self._set(write_fence_rev=0)
+            if self.on_token is not None:
+                await self.on_token(token)
+            return True
+        log.info("no newer token was saved: a sign-in may go ahead")
+        self._set(write_fence_rev=0)
+        return False
+
+    async def _reconcile_lost(self):
+        started = self.wall()
+        try:
+            rec = await self._vcall(self.vault.record, self.record_name)
         except _vault.Unsupported:
             self.unavailable = True
             log.warning("hub can't fence token writes; stopped")
@@ -533,14 +875,24 @@ class Account:
             log.info("session record read failed: %s", type(exc).__name__)
             self.retry_resume = "resume"
             return
+        if not self._record_current(rec):
+            self.retry_resume = "resume"   # other credentials: the next poll applies them first
+            return
         token = self._token_from(rec)
         lost_rev = self.acct.get("lost_rev")
-        if token and isinstance(lost_rev, int) and (rec.rev or 0) > lost_rev:
+        if token and isinstance(lost_rev, int) and (rec.rev or 0) > lost_rev \
+                and not self._newer_may_land(started, rec.rev):
             log.info("the token was saved before the restart: laundry alerts resume")
             self.token = token
             self._enter("ok", extra={"rev": rec.rev, "lost_rev": None})   # one write (review r6 item 1)
             if self.on_token is not None:
                 await self.on_token(token)
+            return
+        if self._fenced(started):
+            # The writer's last write (from before the restart) may still land (review r13): still save_lost,
+            # asked again after the write fence.
+            log.info("save_lost: a write may still land: checking again after the write fence")
+            self.retry_resume = "resume"
             return
         self._lost_gives_up()
 
@@ -618,9 +970,11 @@ class Account:
         """In save_lost: non-actionable (no challenge, every tap stale)."""
         return self.expired_out or (self.state() == "needs_mfa" and self.acct.get("last_error") == SAVE_LOST_ERROR)
 
-    def _lost_gives_up(self):
+    def _lost_gives_up(self, keep_marker=False):
         """save_lost ends without the write (the writer gave up, or a restart lost the session): the ordinary
-        signed-out card, which can Send, and the existing signed_out push (one more)."""
+        signed-out card, which can Send, and the existing signed_out push (one more). ``keep_marker``: a write
+        made under a tapped sign-in's pending marker may have landed and the vault couldn't say yet, so the
+        marker stays for recovery (review r12)."""
         self.expired_out, self.expired_since = False, None
         self.token = None
         self.session_access = None
@@ -634,7 +988,14 @@ class Account:
             # hadn't taken it yet, so exactly one push.
             d["account"].update(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ,
                                 lost_rev=None, push=intent)
-            d["pending"] = None
+            if not keep_marker:
+                d["pending"] = None
+            elif d.get("pending") is not None:
+                # The kept marker has had its signed_out push (review r13 item 2): recovery finding it absent
+                # later only clears it, before or after a restart.
+                d["pending"]["signed_out"] = occ
+        if not keep_marker:
+            self._marker_maybe_landed = False
         self.store.commit(mut)
         self._fire(intent)
 
@@ -704,16 +1065,32 @@ class Account:
                     if tok is None or self.token != tok:
                         return
                     if self.expired_out and self.mono() - (self.expired_since or 0) >= SAVE_LOST_GIVE_UP_S:
-                        # save_lost for too long: the writer gives up and the admin can sign in again.
+                        # save_lost for too long: the writer gives up and the admin can sign in again. If a write
+                        # under a tapped sign-in's marker may have landed, the vault is asked first (review r12).
+                        marker = self.store.data.get("pending")
+                        verdict = "absent"
+                        if marker and self._marker_maybe_landed and marker.get("name") == self.record_name:
+                            verdict, vtok, vrev = await self._marker_verdict(marker)
+                        if verdict == "ok":
+                            log.info("the tapped sign-in's token was saved after all: resuming")
+                            self.token = vtok
+                            self.unsaved = None
+                            self.expired_out, self.expired_since = False, None
+                            self._commit_ok(vrev)
+                            res = "landed"
+                            if self.on_token is not None:
+                                await self.on_token(vtok)
+                            return
                         log.warning("token still not saved; giving up: signed out")
                         res = "gave_up"
-                        self._lost_gives_up()
+                        self._lost_gives_up(keep_marker=verdict == "unknown")
                         return
                     res = await self._write_token(tok, self.acct.get("cred_rev") or "")
                     if res == "ok" and self.store.data.get("pending"):
                         # A tapped sign-in's token that missed its save deadline: now saved, so a restart
                         # has nothing to reconcile.
                         self.store.commit(lambda d: d.__setitem__("pending", None))
+                        self._marker_maybe_landed = False
                     if res != "failed":
                         return
                 delay = min(delay * 2, 300)
@@ -733,14 +1110,19 @@ class Account:
     async def _write_token(self, token, cred_rev, attempts=3):
         rev = (self.acct.get("rev") or 0) + 1
         value = json.dumps({"cred_mac": self.cred_mac, "refresh_token": token, "saved_at": int(self.wall())})
+        self._last_write_unknown = False
         for _ in range(attempts):
+            self._fence_write(rev)
             try:
-                res = await asyncio.to_thread(self.vault.write, self.record_name, value, rev, cred_rev)
+                res = await self._vcall(self.vault.write, self.record_name, value, rev, cred_rev)
             except _vault.Unsupported:
                 self.unavailable = True
                 return "unsupported"
             except Exception as exc:
                 log.info("token write failed: %s", type(exc).__name__)
+                self._last_write_unknown = True   # the RPC may have landed with its reply lost
+                if self.store.data.get("pending"):
+                    self._marker_maybe_landed = True
                 return "failed"
             if res.result in ("written", "same"):
                 self._set(rev=rev)
@@ -756,6 +1138,13 @@ class Account:
         busy = self._hold("busy")
         if busy:
             return "busy", busy
+        if self._unconfirmed_rev():
+            # A token write newer than any token known dead or saved may have landed (review r14 item 1, r15):
+            # no password sign-in, automatic or tapped, until its fence has passed and a poll has read the vault
+            # after it (the read runs in the poll, never in a tap: the tap holds the hub's install-row lock).
+            if self._fenced(now):
+                return "busy", self.acct.get("write_fence")
+            return "busy", now + SETTLE_WAIT_S
         times = sorted(t for t in self.store.data["limits"]["passwords"] if now - t < DAY)
         if len(times) >= PASSWORDS_DAY:
             return "daily_limit", times[0] + DAY
@@ -774,10 +1163,18 @@ class Account:
         self.store.commit(mut)
 
     async def _auto_signin(self, reason, allow_from=None):
-        if self.save_lost():
-            return
+        if self.save_lost() or self._recovery_owed():
+            return   # never a password sign-in while a saved token may be waiting (review r11 item 3)
         state = self.state()
         if state in NO_AUTO and (allow_from is None or state not in allow_from):
+            return
+        if allow_from is None and self._unconfirmed_rev():
+            # GE refused a token (or none was found) while a newer token's write is unsettled (review r14 item 1):
+            # the vault is read again, after that write's fence, before any password sign-in.
+            log.info("a newer token write may have landed: reading the vault again before any sign-in")
+            self.retry_resume = ("resume", reason)
+            if self.state() == "ok":
+                self._enter("starting")
             return
         if self.signin_unsaved is not None:
             # GE already gave a token that only failed to save: save it, never sign in again for it.
@@ -902,12 +1299,7 @@ class Account:
         self.token = token
         res = await self._write_token(token, cred_rev)
         if res == "ok":
-            def mut(d):
-                d["backoff_step"] = 0
-                d["holds"].pop("backoff", None)
-                self._new_episode(d)
-            self.store.commit(mut)
-            self._enter("ok", by_tap=by_tap)
+            self._commit_ok(self.acct.get("rev") or 0, by_tap=by_tap)
             if self.on_token is not None:
                 await self.on_token(token)
             return "ok"
@@ -951,9 +1343,11 @@ class Account:
             # A save the 60 s poll hasn't seen yet: no challenge until it has.
             self._spawn(self.poll())
             return ap.AccountState("starting", email=email)
-        if self.tapping:
+        if self.tapping or not self.started or self._recovery_owed():
             # A tap is waiting on GE (review round 2, item 3): the step has moved but the card's state hasn't
-            # yet, so no challenge is issued; the card reads "Checking the sign-in…" until the tap ends.
+            # yet, so no challenge is issued; the card reads "Checking the sign-in…" until the tap ends. The
+            # same before this process has read the credentials, and while a pending save is unreconciled
+            # (review r11 item 2): nothing on the card can be tapped until they are checked.
             return ap.AccountState("starting", email=email)
         if self.state() == "mfa_locked" and not self._hold("locked"):
             # The hold is over: back to Send code, and nothing signs in by itself (UX change 4).
@@ -994,6 +1388,8 @@ class Account:
             att = self._live_attempt()
             stage = "code" if att is not None and att.stage == "code" else "send"
             hold = max(self._hold("too_many") or 0, self._hold("locked") or 0)
+            if stage == "send":
+                hold = max(hold, self._fence_hold(now))
             kw.update(mfa_stage=stage, mfa_reason=acct.get("mfa_reason") or "first",
                       challenge=self._challenge(cred_rev, "mfa", stage), purpose="mfa")
             if hold:
@@ -1015,7 +1411,17 @@ class Account:
             if hold:
                 kw["hold_until"] = hold
             return ap.AccountState("mfa_locked", **kw)
+        if state in ("mfa_unsupported", "bad_credentials"):
+            fence = self._fence_hold(now)
+            if fence:
+                kw["hold_until"] = fence
         return ap.AccountState(state, **kw)
+
+    def _fence_hold(self, now):
+        """When Send code (a password sign-in) is refused as busy because a newer token write may have landed
+        (review r14 item 1, lead ruling; r15): its end, shown on the card so the button waits instead of failing."""
+        refused = self._password_refusal(now) if self._unconfirmed_rev() else None
+        return refused[1] if refused is not None and refused[0] == "busy" else 0
 
     # -- the account_accept hook -------------------------------------------------------------------------
     async def accept(self, challenge, cred_rev, mono_deadline, action, code=None, tap=None):
@@ -1028,44 +1434,53 @@ class Account:
                 code = ap.normalize_code(code)
             except ValueError:
                 return ap.AccountResult("bad_format")
-        async with self.lock:
-            # Checked again after the lock: a wait here must not outlive the hub's deadline.
-            if self.mono() >= mono_deadline - 1:
-                return ap.AccountResult("stale")
-            if self.save_lost():
-                # Review r4 item 2: no tap acts while the writer owns recovery, whatever challenge it carries.
-                return ap.AccountResult("stale")
-            c = self.challenges.get(challenge)
-            want = {"accept": ("terms", "consent"), "mfa_send": ("mfa",), "mfa_verify": ("mfa",)}[action]
-            if (c is None or c["step"] != self.step or c["expires"] <= self.mono() or c["cred_gen"] != self.cred_gen
-                    or c["cred_rev"] != cred_rev or cred_rev != self.acct.get("cred_rev")
-                    or c["purpose"] not in want or (action == "mfa_verify" and c["stage"] != "code")):
-                if c is not None and c["expires"] <= self.mono() and action == "accept":
-                    self._fresh_form_after_expiry()
-                return ap.AccountResult("stale")
-            # The card the challenge was drawn for must still be the one on screen (review round 2, item 3):
-            # the same attempt and, for Send code / Sign in, the same stage. Checked before anything is spent.
-            if c["attempt"] != (self.attempt.id if self.attempt else None) or (
-                    action != "accept" and c["stage"] != self._mfa_stage()):
-                return ap.AccountResult("stale")
-            # Consume: every challenge of this step is spent by this one tap.
-            self._drop_challenges()
-            self.tapping, self.tap = True, tap
-            try:
-                if action == "accept":
-                    return await self._accept(c, mono_deadline)
-                if action == "mfa_send":
-                    return await self._send(mono_deadline)
-                return await self._verify(code, mono_deadline)
-            except TapAbandoned:
-                # The hook gave up before this request left: nothing was sent (the hub says so).
-                return ap.AccountResult("error")
-            except asyncio.CancelledError:
-                if tap is not None and tap.dispatched:
-                    await self._lost_tap(action)
-                raise
-            finally:
-                self.tapping, self.tap = False, None
+        got = await self._tap_lock(mono_deadline)
+        if got != "ok":
+            return ap.AccountResult(got)
+        try:
+            return await self._accept_locked(challenge, cred_rev, mono_deadline, action, code, tap)
+        finally:
+            self.lock.release()
+
+    async def _accept_locked(self, challenge, cred_rev, mono_deadline, action, code, tap):
+        # Checked again after the lock: a wait here must not outlive the hub's deadline.
+        if self.mono() >= mono_deadline - 1:
+            return ap.AccountResult("stale")
+        if self.save_lost() or not self.started or self._recovery_owed():
+            # Review r4 item 2: no tap acts while the writer owns recovery, whatever challenge it carries; nor
+            # before the credentials are read, nor while a pending save is unreconciled (review r11 items 2-4).
+            return ap.AccountResult("stale")
+        c = self.challenges.get(challenge)
+        want = {"accept": ("terms", "consent"), "mfa_send": ("mfa",), "mfa_verify": ("mfa",)}[action]
+        if (c is None or c["step"] != self.step or c["expires"] <= self.mono() or c["cred_gen"] != self.cred_gen
+                or c["cred_rev"] != cred_rev or cred_rev != self.acct.get("cred_rev")
+                or c["purpose"] not in want or (action == "mfa_verify" and c["stage"] != "code")):
+            if c is not None and c["expires"] <= self.mono() and action == "accept":
+                self._fresh_form_after_expiry()
+            return ap.AccountResult("stale")
+        # The card the challenge was drawn for must still be the one on screen (review round 2, item 3):
+        # the same attempt and, for Send code / Sign in, the same stage. Checked before anything is spent.
+        if c["attempt"] != (self.attempt.id if self.attempt else None) or (
+                action != "accept" and c["stage"] != self._mfa_stage()):
+            return ap.AccountResult("stale")
+        # Consume: every challenge of this step is spent by this one tap.
+        self._drop_challenges()
+        self.tapping, self.tap = True, tap
+        try:
+            if action == "accept":
+                return await self._accept(c, mono_deadline)
+            if action == "mfa_send":
+                return await self._send(mono_deadline)
+            return await self._verify(code, mono_deadline)
+        except TapAbandoned:
+            # The hook gave up before this request left: nothing was sent (the hub says so).
+            return ap.AccountResult("error")
+        except asyncio.CancelledError:
+            if tap is not None and tap.dispatched:
+                await self._lost_tap(action)
+            raise
+        finally:
+            self.tapping, self.tap = False, None
 
     def _dispatch(self):
         """Called right before each GE request of a tap: marks the tap dispatched, or refuses if the hook
@@ -1431,9 +1846,15 @@ class Account:
 
     def _finish_current(self, cred_rev, cred_gen, fid):
         """The finish still belongs to the account, credentials and tap that started it (checked before the
-        exchange, before the save and on every save retry)."""
-        return (cred_gen == self.cred_gen and cred_rev == (self.acct.get("cred_rev") or "")
-                and self.state() == "finishing" and fid is not None and fid == self.finish_id)
+        exchange)."""
+        return self._finish_owned(cred_gen, fid) and cred_rev == (self.acct.get("cred_rev") or "")
+
+    def _finish_owned(self, cred_gen, fid):
+        """The finish still belongs to the account and tap that started it, whatever save it is fenced to:
+        once GE has handed over the token, a save of the same values is handled by one fenced write against
+        the new save (review r10 item 3); new values bump cred_gen."""
+        return (cred_gen == self.cred_gen and self.state() == "finishing"
+                and fid is not None and fid == self.finish_id)
 
     def _abandon_finish(self, cred_gen, fid):
         """A finish whose credentials were saved again (same account) mid-way: nothing is exchanged or
@@ -1454,7 +1875,7 @@ class Account:
                     token, paused = await self._exchange(att, auth_code, location, started)
                     if paused:
                         return
-                if not self._finish_current(cred_rev, cred_gen, fid):
+                if not self._finish_owned(cred_gen, fid):
                     return self._abandon_finish(cred_gen, fid)
                 if not token:
                     self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
@@ -1497,34 +1918,56 @@ class Account:
         rev = (self.acct.get("rev") or 0) + 1
         key = self._fp_key()
         until = self.wall() + SAVE_S
+        fp = fingerprint(key, token)
         self.store.commit(lambda d: d.__setitem__("pending", {
-            "name": self.record_name, "rev": rev, "cred_rev": cred_rev, "fp": fingerprint(key, token),
+            "name": self.record_name, "rev": rev, "cred_rev": cred_rev, "fp": fp,
             "occurrence_id": None, "save_until": until}))
+        self._marker_maybe_landed = False    # a new marker: none of its writes has been tried yet
         self.token = token
         delay = 2
         first_fail = None
         while True:
-            if fid is not None and not self._finish_current(cred_rev, cred_gen, fid):
-                self.store.commit(lambda d: d.__setitem__("pending", None))
+            if fid is not None and not self._finish_owned(cred_gen, fid):
+                clear = self._marker_clear(fp)
+                if clear is not None:
+                    self.store.commit(clear)
                 return self._abandon_finish(cred_gen, fid)
             if cred_gen != self.cred_gen:
                 return
-            res = await self._write_token(token, cred_rev)
+            if cred_rev != (self.acct.get("cred_rev") or ""):
+                # A poll applied a same-value save during the exchange or the backoff: the write would be
+                # refused, so go straight to the one write against the new save.
+                res = "cred_changed"
+            else:
+                res = await self._write_token(token, cred_rev)
             if res == "ok":
-                self.store.commit(lambda d: d.__setitem__("pending", None))
-
-                def mut(d):
-                    d["backoff_step"] = 0
-                    d["holds"].pop("backoff", None)
-                    self._new_episode(d)
-                self.store.commit(mut)
-                self._enter("ok", by_tap=True)
-                if self.on_token is not None:
-                    await self.on_token(token)
-                return
+                return await self._finish_saved(token)
             if res == "cred_changed":
+                # A Settings save landed while this finish ran (#592 E4). The same values saved again: one
+                # more fenced write against the new save. Different values, or that write failing too: the
+                # token is dropped and the card leaves finishing for Send code (never stays on finishing).
+                new_rev = await self._same_values_rev(cred_gen)
+                if new_rev is not None:
+                    def rebind(d):
+                        d["account"]["cred_rev"] = new_rev
+                        if d.get("pending") is not None:
+                            d["pending"]["cred_rev"] = new_rev
+                    self.store.commit(rebind)   # one write: a restart reconciles the marker against the new save
+                    self._drop_challenges()
+                    res = await self._write_token(token, new_rev, attempts=1)
+                    if res == "ok":
+                        return await self._finish_saved(token)
+                # A refusal (cred_changed, conflict) or an unreadable re-read settles only this last write. If
+                # ANY write of this finish failed in transit it may have landed (its reply lost): the marker
+                # stays and the vault decides at the next poll (recovery; review r11, r12).
                 self.token = None
-                self.store.commit(lambda d: d.__setitem__("pending", None))
+                clear = self._marker_clear(fp)
+                if cred_gen == self.cred_gen and self.state() == "finishing":
+                    self.finish_id = None
+                    self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
+                                last_error="finish_failed", also=clear)
+                elif clear is not None:
+                    self.store.commit(clear)
                 self._spawn(self.poll())
                 return
             if first_fail is None:
@@ -1554,6 +1997,28 @@ class Account:
                 await self.lock.acquire()
             delay = min(delay * 2, 60)
 
+    async def _finish_saved(self, token):
+        """The fenced write landed: ok, the marker cleared and the backoff reset in one write (review r11
+        item 3), then run on the token."""
+        self.finish_id = None
+        self._commit_ok(self.acct.get("rev") or 0)
+        if self.on_token is not None:
+            await self.on_token(token)
+
+    async def _same_values_rev(self, cred_gen):
+        """After a fenced write came back cred_changed: the new save's cred_rev when it holds the same email and
+        password as this finish (a same-value save), else None (new values, a read failure or a newer finish)."""
+        try:
+            email, password, cred_rev = await self._vcall(self.vault.creds)
+        except Exception as exc:
+            log.info("credential read after cred_changed failed: %s", type(exc).__name__)
+            return None
+        if cred_gen != self.cred_gen or not (email and password) or not cred_rev:
+            return None
+        if self._mac(email, password) != self.cred_mac:
+            return None
+        return cred_rev
+
     def _fp_key(self):
         key = self.store.data.get("fp_key")
         if not key:
@@ -1563,44 +2028,18 @@ class Account:
 
     async def _save_failed(self):
         """save_until passed with no confirmed write: one signed_out push (occurrence in the marker first)."""
-        occ = _rand.token_hex(8)
-
-        def mark(d):
-            if d.get("pending") is not None:
-                d["pending"]["occurrence_id"] = d["pending"].get("occurrence_id") or occ
-        self.store.commit(mark)
-        occ = (self.store.data.get("pending") or {}).get("occurrence_id") or occ
+        occ = (self.store.data.get("pending") or {}).get("occurrence_id") or _rand.token_hex(8)
+        self.token = None
+        self.finish_id = None
+        self.expired_out, self.expired_since = False, None
         if self.on_signed_out is not None:
             await self.on_signed_out()
         intent = self._intent("signed_out", occ)
-        self._set(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ, push=intent)
+        # The outcome, its push intent and the marker's removal in one commit (review r11): a restart before it
+        # reconciles the marker again and pushes once; one after it finds no marker.
+        self._set(also=lambda d: d.__setitem__("pending", None), state="needs_mfa", mfa_reason="signed_out",
+                  last_error="", occurrence_id=occ, lost_rev=None, push=intent)
         self._fire(intent)
-        self.store.commit(lambda d: d.__setitem__("pending", None))
-
-    async def _reconcile_pending(self, cred_rev):
-        """A restart with a pending marker (R11-1). True when the state is settled here."""
-        marker = self.store.data["pending"]
-        if marker.get("cred_rev") != cred_rev or marker.get("name") != self.record_name:
-            self.store.commit(lambda d: d.__setitem__("pending", None))
-            return False
-        try:
-            rec = await asyncio.to_thread(self.vault.record, marker["name"])
-        except _vault.Unsupported:
-            self.unavailable = True
-            return True
-        except Exception as exc:
-            log.info("session record read failed: %s", type(exc).__name__)
-            self.retry_resume = "pending"   # the marker stays; the next poll reconciles it
-            return True
-        rev = rec.rev or 0
-        if rec.value and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"]))
-                          or rev > marker["rev"]):
-            self.store.commit(lambda d: d.__setitem__("pending", None))
-            self._set(state="ok", last_error="", rev=rev)
-            await self._resume_or_gate(reason="signed_out")
-            return True
-        await self._save_failed()
-        return True
 
     def _fp_matches(self, value, fp):
         try:

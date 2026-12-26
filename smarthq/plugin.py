@@ -63,5 +63,5 @@ spec = PluginSpec(
     settings=SETTINGS,
     network="outbound",
     lifecycle="always",
-    memory_mb=128,
+    memory_mb=96,
 )
