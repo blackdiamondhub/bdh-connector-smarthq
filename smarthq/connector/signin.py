@@ -202,6 +202,10 @@ class Account:
         self.inherited_marker = False       # the pending marker predates this process (a restart): R11-1 push
         self.vault_busy = 0                 # a vault RPC made while holding the lock is in flight (review r11)
         self._last_write_unknown = False    # the last token write failed in transit (it may have landed)
+        # Some token write made while the pending marker was on disk failed in transit, so it may have landed
+        # (review r12): from then on only the vault (recovery) may clear that marker; a later refusal or an
+        # unreadable check settles only the later write.
+        self._marker_maybe_landed = False
         self.unavailable = False
         self.last_expiry_signin = None      # §1.7.2: one fresh attempt per 10 min after an expired tap
         self.tasks = set()
@@ -285,7 +289,22 @@ class Account:
             d["backoff_step"] = 0
             d["holds"].pop("backoff", None)
             self._new_episode(d)
+        self._marker_maybe_landed = False
         self._enter("ok", by_tap=by_tap, extra={"rev": rev, "lost_rev": None}, also=also)
+
+    def _marker_clear(self, fp):
+        """The store change that removes this finish's pending marker, for the caller to commit with its
+        outcome, or None when it must stay (review r12): it is another finish's (or already gone), or a write
+        made under it failed in transit and so may have landed. Only the vault (recovery) settles that."""
+        if self._marker_maybe_landed:
+            return None
+        if (self.store.data.get("pending") or {}).get("fp") != fp:
+            return None
+
+        def clear(d):
+            if (d.get("pending") or {}).get("fp") == fp:
+                d["pending"] = None
+        return clear
 
     # -- the vault and the tap lock (review r11 item 1) ---------------------------------------------------
     # Every vault RPC takes the hub's install-row lock, and a tap holds that row lock while its hook waits for
@@ -511,6 +530,26 @@ class Account:
                     last_error="finish_failed")
         return True
 
+    async def _marker_verdict(self, marker):
+        """The vault on the pending marker: ("ok", token, rev) when the marked write (or a newer one) is there
+        for these credentials, ("absent", None, 0) when it certainly isn't, ("unknown", None, 0) when the vault
+        can't tell yet (a failed read, a record from another save, a tap or a newer marker in between)."""
+        try:
+            rec = await self._vcall(self.vault.record, marker["name"])
+        except _vault.Unsupported:
+            self.unavailable = True
+            return "unknown", None, 0
+        except Exception as exc:
+            log.info("session record read failed: %s", type(exc).__name__)
+            return "unknown", None, 0
+        if not self._record_current(rec) or self.tapping or self.store.data.get("pending") != marker:
+            return "unknown", None, 0   # a save landed after these credentials were applied: the next poll
+        token = self._token_from(rec)
+        rev = rec.rev or 0
+        if token and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"])) or rev > marker["rev"]):
+            return "ok", token, rev
+        return "absent", None, 0
+
     async def _recover(self):
         """The pending marker against the vault: "ok", "failed", "deferred" or "dropped" (another account's)."""
         marker = self.store.data["pending"]
@@ -518,20 +557,12 @@ class Account:
             # Written for other credentials (the record name pins the email and password): never used.
             self.store.commit(lambda d: d.__setitem__("pending", None))
             self.inherited_marker = False
+            self._marker_maybe_landed = False
             return "dropped"
-        try:
-            rec = await self._vcall(self.vault.record, marker["name"])
-        except _vault.Unsupported:
-            self.unavailable = True
+        verdict, token, rev = await self._marker_verdict(marker)
+        if verdict == "unknown":
             return "deferred"
-        except Exception as exc:
-            log.info("session record read failed: %s", type(exc).__name__)
-            return "deferred"
-        if not self._record_current(rec) or self.tapping or self.store.data.get("pending") != marker:
-            return "deferred"   # a save landed after these credentials were applied: the next poll decides
-        token = self._token_from(rec)
-        rev = rec.rev or 0
-        if token and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"])) or rev > marker["rev"]):
+        if verdict == "ok":
             log.info("the tapped sign-in's token was saved: laundry alerts resume")
             self.finish_id = None
             self.token = token
@@ -541,14 +572,18 @@ class Account:
             if self.on_token is not None:
                 await self.on_token(token)
             return "ok"
+        self._marker_maybe_landed = False   # the vault answered: nothing of the marker's landed
         if self.inherited_marker:
             await self._save_failed()   # a restart lost the session (R11-1): one signed_out push
         else:
-            # The finish task died in this process; a tap caused it, so no push: back to Send code.
+            # The finish task died in this process (or the writer gave up already); a tap caused it, so no
+            # push: back to Send code. A card already on needs_mfa (the finish's own outcome, or the writer's
+            # signed-out card with its push sent) keeps its text.
             self.token = None
             self.finish_id = None
+            last = (self.acct.get("last_error") or "") if self.state() == "needs_mfa" else "finish_failed"
             self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
-                        last_error="finish_failed", also=lambda d: d.__setitem__("pending", None))
+                        last_error=last, also=lambda d: d.__setitem__("pending", None))
         self.inherited_marker = False
         return "failed"
 
@@ -621,6 +656,7 @@ class Account:
         self.cred_gen += 1
         self.retry_auto = False
         self.inherited_marker = False
+        self._marker_maybe_landed = False   # the marker below is for the old record (other email/password)
         self.retry_reason = self.retry_allow = self.retry_resume = self.signin_unsaved = None
 
         def mut(d):
@@ -813,9 +849,11 @@ class Account:
         """In save_lost: non-actionable (no challenge, every tap stale)."""
         return self.expired_out or (self.state() == "needs_mfa" and self.acct.get("last_error") == SAVE_LOST_ERROR)
 
-    def _lost_gives_up(self):
+    def _lost_gives_up(self, keep_marker=False):
         """save_lost ends without the write (the writer gave up, or a restart lost the session): the ordinary
-        signed-out card, which can Send, and the existing signed_out push (one more)."""
+        signed-out card, which can Send, and the existing signed_out push (one more). ``keep_marker``: a write
+        made under a tapped sign-in's pending marker may have landed and the vault couldn't say yet, so the
+        marker stays for recovery (review r12)."""
         self.expired_out, self.expired_since = False, None
         self.token = None
         self.session_access = None
@@ -829,7 +867,10 @@ class Account:
             # hadn't taken it yet, so exactly one push.
             d["account"].update(state="needs_mfa", mfa_reason="signed_out", last_error="", occurrence_id=occ,
                                 lost_rev=None, push=intent)
-            d["pending"] = None
+            if not keep_marker:
+                d["pending"] = None
+        if not keep_marker:
+            self._marker_maybe_landed = False
         self.store.commit(mut)
         self._fire(intent)
 
@@ -899,16 +940,32 @@ class Account:
                     if tok is None or self.token != tok:
                         return
                     if self.expired_out and self.mono() - (self.expired_since or 0) >= SAVE_LOST_GIVE_UP_S:
-                        # save_lost for too long: the writer gives up and the admin can sign in again.
+                        # save_lost for too long: the writer gives up and the admin can sign in again. If a write
+                        # under a tapped sign-in's marker may have landed, the vault is asked first (review r12).
+                        marker = self.store.data.get("pending")
+                        verdict = "absent"
+                        if marker and self._marker_maybe_landed and marker.get("name") == self.record_name:
+                            verdict, vtok, vrev = await self._marker_verdict(marker)
+                        if verdict == "ok":
+                            log.info("the tapped sign-in's token was saved after all: resuming")
+                            self.token = vtok
+                            self.unsaved = None
+                            self.expired_out, self.expired_since = False, None
+                            self._commit_ok(vrev)
+                            res = "landed"
+                            if self.on_token is not None:
+                                await self.on_token(vtok)
+                            return
                         log.warning("token still not saved; giving up: signed out")
                         res = "gave_up"
-                        self._lost_gives_up()
+                        self._lost_gives_up(keep_marker=verdict == "unknown")
                         return
                     res = await self._write_token(tok, self.acct.get("cred_rev") or "")
                     if res == "ok" and self.store.data.get("pending"):
                         # A tapped sign-in's token that missed its save deadline: now saved, so a restart
                         # has nothing to reconcile.
                         self.store.commit(lambda d: d.__setitem__("pending", None))
+                        self._marker_maybe_landed = False
                     if res != "failed":
                         return
                 delay = min(delay * 2, 300)
@@ -938,6 +995,8 @@ class Account:
             except Exception as exc:
                 log.info("token write failed: %s", type(exc).__name__)
                 self._last_write_unknown = True   # the RPC may have landed with its reply lost
+                if self.store.data.get("pending"):
+                    self._marker_maybe_landed = True
                 return "failed"
             if res.result in ("written", "same"):
                 self._set(rev=rev)
@@ -1706,15 +1765,19 @@ class Account:
         rev = (self.acct.get("rev") or 0) + 1
         key = self._fp_key()
         until = self.wall() + SAVE_S
+        fp = fingerprint(key, token)
         self.store.commit(lambda d: d.__setitem__("pending", {
-            "name": self.record_name, "rev": rev, "cred_rev": cred_rev, "fp": fingerprint(key, token),
+            "name": self.record_name, "rev": rev, "cred_rev": cred_rev, "fp": fp,
             "occurrence_id": None, "save_until": until}))
+        self._marker_maybe_landed = False    # a new marker: none of its writes has been tried yet
         self.token = token
         delay = 2
         first_fail = None
         while True:
             if fid is not None and not self._finish_owned(cred_gen, fid):
-                self.store.commit(lambda d: d.__setitem__("pending", None))
+                clear = self._marker_clear(fp)
+                if clear is not None:
+                    self.store.commit(clear)
                 return self._abandon_finish(cred_gen, fid)
             if cred_gen != self.cred_gen:
                 return
@@ -1731,7 +1794,6 @@ class Account:
                 # more fenced write against the new save. Different values, or that write failing too: the
                 # token is dropped and the card leaves finishing for Send code (never stays on finishing).
                 new_rev = await self._same_values_rev(cred_gen)
-                unknown = False
                 if new_rev is not None:
                     def rebind(d):
                         d["account"]["cred_rev"] = new_rev
@@ -1742,16 +1804,17 @@ class Account:
                     res = await self._write_token(token, new_rev, attempts=1)
                     if res == "ok":
                         return await self._finish_saved(token)
-                    # A failed RPC may have landed (the reply lost): the marker stays and the vault decides at the
-                    # next poll (recovery, review r11); a refusal (cred_changed, conflict) certainly didn't.
-                    unknown = res == "failed" and self._last_write_unknown
+                # A refusal (cred_changed, conflict) or an unreadable re-read settles only this last write. If
+                # ANY write of this finish failed in transit it may have landed (its reply lost): the marker
+                # stays and the vault decides at the next poll (recovery; review r11, r12).
                 self.token = None
-                if not unknown:
-                    self.store.commit(lambda d: d.__setitem__("pending", None))
+                clear = self._marker_clear(fp)
                 if cred_gen == self.cred_gen and self.state() == "finishing":
                     self.finish_id = None
                     self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
-                                last_error="finish_failed")
+                                last_error="finish_failed", also=clear)
+                elif clear is not None:
+                    self.store.commit(clear)
                 self._spawn(self.poll())
                 return
             if first_fail is None:
