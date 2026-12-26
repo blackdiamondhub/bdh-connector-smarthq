@@ -366,10 +366,31 @@ class Account:
             log.info("credential read failed: %s", type(exc).__name__)
             return
         async with self.lock:
+            await self._settle_orphan_finish()
             if cred_rev != self.acct.get("cred_rev"):
                 await self._saved(email, password, cred_rev)
             else:
                 await self._retry_due()
+
+    async def _settle_orphan_finish(self):
+        """The finishing bound: finishing is owned by a live finish task. With none running (it ended, was
+        cancelled or never started), the next 60 s poll leaves finishing, so nothing stays on finishing longer
+        than the finish task itself plus one poll. A pending marker means the write's outcome is unknown: it is
+        reconciled from the vault as at a restart; otherwise the card goes back to Send code."""
+        if self.state() != "finishing" or self.tapping:
+            return False
+        if self.finish_task is not None and not self.finish_task.done():
+            return False
+        log.info("finishing with no finish task: settling it")
+        self.finish_id = None
+        if self.store.data.get("pending"):
+            await self._reconcile_pending(self.acct.get("cred_rev") or "")
+            if self.state() != "finishing":
+                return True
+        self.token = None
+        self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
+                    last_error="finish_failed")
+        return True
 
     async def _retry_due(self):
         """The recovery point, run by every 60 s poll with unchanged credentials (no edit or restart needed,
@@ -1511,20 +1532,27 @@ class Account:
                 return
             res = await self._write_token(token, cred_rev)
             if res == "ok":
-                self.store.commit(lambda d: d.__setitem__("pending", None))
-
-                def mut(d):
-                    d["backoff_step"] = 0
-                    d["holds"].pop("backoff", None)
-                    self._new_episode(d)
-                self.store.commit(mut)
-                self._enter("ok", by_tap=True)
-                if self.on_token is not None:
-                    await self.on_token(token)
-                return
+                return await self._finish_saved(token)
             if res == "cred_changed":
+                # A Settings save landed while this finish ran (#592 E4). The same values saved again: one
+                # more fenced write against the new save. Different values, or that write failing too: the
+                # token is dropped and the card leaves finishing for Send code (never stays on finishing).
+                new_rev = await self._same_values_rev(cred_gen)
+                if new_rev is not None:
+                    def rebind(d):
+                        d["account"]["cred_rev"] = new_rev
+                        if d.get("pending") is not None:
+                            d["pending"]["cred_rev"] = new_rev
+                    self.store.commit(rebind)   # one write: a restart reconciles the marker against the new save
+                    self._drop_challenges()
+                    if await self._write_token(token, new_rev, attempts=1) == "ok":
+                        return await self._finish_saved(token)
                 self.token = None
                 self.store.commit(lambda d: d.__setitem__("pending", None))
+                if cred_gen == self.cred_gen and self.state() == "finishing":
+                    self.finish_id = None
+                    self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
+                                last_error="finish_failed")
                 self._spawn(self.poll())
                 return
             if first_fail is None:
@@ -1553,6 +1581,33 @@ class Account:
             finally:
                 await self.lock.acquire()
             delay = min(delay * 2, 60)
+
+    async def _finish_saved(self, token):
+        """The fenced write landed: clear the marker, reset the backoff and run on the token."""
+        self.store.commit(lambda d: d.__setitem__("pending", None))
+
+        def mut(d):
+            d["backoff_step"] = 0
+            d["holds"].pop("backoff", None)
+            self._new_episode(d)
+        self.store.commit(mut)
+        self._enter("ok", by_tap=True)
+        if self.on_token is not None:
+            await self.on_token(token)
+
+    async def _same_values_rev(self, cred_gen):
+        """After a fenced write came back cred_changed: the new save's cred_rev when it holds the same email and
+        password as this finish (a same-value save), else None (new values, a read failure or a newer finish)."""
+        try:
+            email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
+        except Exception as exc:
+            log.info("credential read after cred_changed failed: %s", type(exc).__name__)
+            return None
+        if cred_gen != self.cred_gen or not (email and password) or not cred_rev:
+            return None
+        if self._mac(email, password) != self.cred_mac:
+            return None
+        return cred_rev
 
     def _fp_key(self):
         key = self.store.data.get("fp_key")

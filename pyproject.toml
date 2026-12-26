@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-connector-smarthq"
-version = "0.1.0b1"
+version = "0.1.0b2"
 description = "Black Diamond Hub connector: GE SmartHQ laundry machines (read-only) with laundry-done alerts"
 readme = "README.md"
 license = { text = "MIT" }

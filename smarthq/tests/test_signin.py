@@ -679,16 +679,102 @@ class CallbackTests(Base):
 
 
 class FinishTests(Base):
+    def pw_posts(self):
+        return len(self.fake.posts("/oauth2/g_authenticate"))
+
     async def test_credentials_change_before_the_save(self):
+        # New values saved while the code was being exchanged: the token is for the old credentials, so it is
+        # dropped, never stored, and the card leaves finishing for the new credentials' own path.
         a = await self.mfa_ready()
         await self.tap(a, "mfa_send")
-        self.vault.cred_rev = "c2"  # an admin saved new credentials meanwhile
+        self.vault.save(password="a-new-password")
         res = await self.tap(a, "mfa_verify", code=fg.GOOD)
         self.assertEqual(res.outcome, "finishing")
         await self.finished(a)
-        self.assertNotEqual(a.state(), "ok")
+        self.assertIsNone(a.token)
         self.assertEqual(self.tokens, [])
         self.assertEqual(self.vault.data, {})
+        self.assertIsNone(self.store.data["pending"])
+        pw = self.pw_posts()
+        await a.poll()
+        # The new credentials' own path: "starting" until the 10-minute password gap allows their sign-in.
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("starting", None))
+        self.assertEqual(self.pw_posts(), pw, "the password gap still holds")
+        self.assertEqual(a.acct.get("cred_rev"), self.vault.cred_rev)
+        self.assertEqual(self.vault.data, {}, "nothing from the old credentials is ever stored")
+
+    async def test_same_values_saved_during_the_exchange_signs_in(self):
+        # #592 E4: the same password saved again while the code is being exchanged. The first fenced write
+        # comes back cred_changed; the connector re-reads, sees the same values and writes once against the
+        # new save. It used to stay on finishing for good.
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.save()   # same values, new cred_rev
+        res = await self.tap(a, "mfa_verify", code=fg.GOOD)
+        self.assertEqual(res.outcome, "finishing")
+        await self.finished(a)
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("ok", ""))
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+        self.assertEqual([w[2] for w in self.vault.writes], ["c1", self.vault.cred_rev],
+                         "one write against the old save, then exactly one against the new one")
+        self.assertEqual(a.acct.get("cred_rev"), self.vault.cred_rev)
+        self.assertIsNone(self.store.data["pending"])
+        pw = self.pw_posts()
+        for _ in range(3):
+            await a.poll()
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(self.pw_posts(), pw, "no password sign-in follows")
+        self.assertEqual(self.pushes, [])
+
+    async def test_same_values_saved_but_the_second_write_fails(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.save()
+        real, calls = self.vault.write, []
+
+        def write(*args):
+            calls.append(args)
+            if len(calls) == 2:
+                raise OSError("hub busy")
+            return real(*args)
+        self.vault.write = write
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await self.finished(a)
+        self.assertEqual(len(calls), 2, "the write against the new save is tried once, not retried")
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
+        self.assertEqual(self.tokens, [])
+        self.assertIsNone(self.store.data["pending"])
+        await a.poll()
+        self.assertNotEqual(a.state(), "finishing")
+
+    async def test_finishing_without_a_finish_task_is_settled_by_the_next_poll(self):
+        # The bound: finishing belongs to a live finish task; with none, the next 60 s poll leaves it.
+        a = await self.mfa_ready()
+        a._set(state="finishing", last_error="")
+        a.finish_task = None
+        pw = self.pw_posts()
+        await a.poll()
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
+        self.assertEqual(self.pw_posts(), pw)
+        self.assertEqual(self.pushes, [], "a tap caused it: no push")
+
+    async def test_finishing_orphan_with_a_landed_write_reconciles_to_ok(self):
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 99
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await asyncio.sleep(0.2)
+        await a.poll()
+        self.assertEqual(a.state(), "finishing", "a live finish task keeps finishing")
+        marker = self.store.data["pending"]
+        a.finish_task.cancel()
+        await asyncio.sleep(0)
+        self.vault.fail_writes = 0
+        self.vault.data[marker["name"]] = json.dumps({"cred_mac": a.cred_mac, "refresh_token": "RT-SECRET-1",
+                                                      "saved_at": 1})
+        self.vault.revs[marker["name"]] = 1
+        await a.poll()
+        self.assertEqual(a.state(), "ok")
         self.assertIsNone(self.store.data["pending"])
 
     async def test_pending_marker_reconciles_on_restart(self):
