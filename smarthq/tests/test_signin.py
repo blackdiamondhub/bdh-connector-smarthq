@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 import unittest
 
@@ -776,6 +777,122 @@ class FinishTests(Base):
         await a.poll()
         self.assertEqual(a.state(), "ok")
         self.assertIsNone(self.store.data["pending"])
+
+    async def orphan_with_landed_write(self):
+        """A finish whose write landed but whose task died before it knew (the marker is on disk)."""
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 99
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await asyncio.sleep(0.2)
+        marker = self.store.data["pending"]
+        a.finish_task.cancel()
+        await asyncio.sleep(0)
+        self.vault.fail_writes = 0
+        self.vault.data[marker["name"]] = json.dumps({"cred_mac": a.cred_mac, "refresh_token": "RT-SECRET-1",
+                                                      "saved_at": 1})
+        self.vault.revs[marker["name"]] = 1
+        self.assertEqual(a.state(), "finishing")
+        return a
+
+    async def test_orphan_never_activates_the_old_accounts_token_after_a_new_save(self):
+        # Review r10 item 1: new credentials saved while an orphaned finish's write sits in the vault. The poll
+        # applies the new credentials first; the old account's token never reaches on_token.
+        a = await self.orphan_with_landed_write()
+        old_mac = a.cred_mac
+        self.vault.save(password="a-new-password")
+        await a.poll()
+        self.assertEqual(self.tokens, [], "the old account's token was used")
+        self.assertNotEqual(a.cred_mac, old_mac)
+        self.assertNotEqual(a.state(), "ok")
+        self.assertNotEqual(a.state(), "finishing")
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual(a.acct.get("cred_rev"), self.vault.cred_rev)
+        for _ in range(2):
+            await a.poll()
+        self.assertEqual(self.tokens, [])
+
+    async def test_the_credential_read_runs_under_the_lock(self):
+        a = await self.mfa_ready()
+        held = []
+        self.vault.between_reads = lambda v: held.append(a.lock.locked())
+        await a.poll()
+        self.assertTrue(held and all(held), "the poll read the credentials outside the lock")
+
+    async def test_a_stale_poll_read_never_rolls_back_a_finish(self):
+        # Review r10 item 1, the other interleaving: a poll reads save R1, a same-value save R2 lands, and the
+        # finish (in its write backoff) must not move on before the poll applies what it read. Before, the
+        # finish advanced to R2 and the poll then applied the stale R1 over it.
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 1
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        for _ in range(50):
+            if a.acct.get("last_error") == "save_pending":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(a.acct.get("last_error"), "save_pending")
+        r1 = self.vault.cred_rev
+        real, gate, reading = self.vault.creds, threading.Event(), threading.Event()
+
+        def creds():
+            got = real()
+            reading.set()
+            gate.wait(10)
+            return got
+        self.vault.creds = creds
+        poll = asyncio.ensure_future(a.poll())
+        await asyncio.to_thread(reading.wait, 5)
+        self.vault.save()                     # same values: R2
+        await asyncio.sleep(2.6)              # the finish's 2 s backoff has run out
+        gate.set()
+        await poll
+        self.vault.creds = real
+        self.assertFalse(a.state() == "ok" and a.acct.get("cred_rev") == r1,
+                         "a stale read rolled the finished account back to R1")
+        await self.finished(a)
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("ok", ""))
+        self.assertEqual(a.acct.get("cred_rev"), self.vault.cred_rev)
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+
+    async def test_repeated_credential_read_failures_still_leave_finishing(self):
+        # Review r10 item 2: with no finish task, finishing is left even when the credentials can't be read;
+        # the landed token waits until a read has checked them.
+        a = await self.orphan_with_landed_write()
+        self.vault.fail_reads = 3
+        for _ in range(3):
+            await a.poll()
+            self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
+        self.assertEqual(self.tokens, [], "a token was used before the credentials were checked")
+        self.assertIsNotNone(self.store.data["pending"], "the marker is held for a checked poll")
+        await a.poll()
+        self.assertEqual(a.state(), "ok")
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual(self.pushes, [])
+
+    async def test_same_values_saved_during_the_write_backoff_keeps_the_token(self):
+        # Review r10 item 3: the first write fails, and a same-value save is applied by a poll during the
+        # backoff. The exchange already happened, so the finish makes its one fenced write against the new save.
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 1
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        for _ in range(50):
+            if a.acct.get("last_error") == "save_pending":
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(a.acct.get("last_error"), "save_pending")
+        self.vault.save()
+        await a.poll()
+        self.assertEqual(a.acct.get("cred_rev"), self.vault.cred_rev)
+        await self.finished(a)
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("ok", ""))
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+        self.assertEqual(self.vault.writes[-1][2], self.vault.cred_rev)
+        self.assertEqual(len(self.vault.writes), 2, "one failed write, then one against the new save")
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual(self.pushes, [])
 
     async def test_pending_marker_reconciles_on_restart(self):
         a = await self.mfa_ready()

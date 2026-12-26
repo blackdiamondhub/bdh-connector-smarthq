@@ -197,6 +197,7 @@ class Account:
         self.step = 0                       # bumped by every tap: a tap consumes every challenge of its step
         self.finish_task = None
         self.finish_id = None
+        self.orphan_marker = False          # an orphaned finish's marker, held until a poll has checked creds
         self.unavailable = False
         self.last_expiry_signin = None      # §1.7.2: one fresh attempt per 10 min after an expired tap
         self.tasks = set()
@@ -358,39 +359,97 @@ class Account:
         if not self.started:
             await self.start()
             return
-        try:
-            email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
-        except _vault.Unsupported:
-            return
-        except Exception as exc:
-            log.info("credential read failed: %s", type(exc).__name__)
-            return
         async with self.lock:
-            await self._settle_orphan_finish()
+            # Review r10 item 1: the read and everything it decides run under one lock, and new credentials are
+            # applied before anything is reconciled, so neither a finish nor a reconcile can act on stale ones.
+            try:
+                email, password, cred_rev = await asyncio.to_thread(self.vault.creds)
+            except _vault.Unsupported:
+                return
+            except Exception as exc:
+                log.info("credential read failed: %s", type(exc).__name__)
+                # Item 2: finishing is still left; the token waits until the credentials can be checked.
+                await self._settle_orphan_finish(creds_checked=False)
+                return
             if cred_rev != self.acct.get("cred_rev"):
                 await self._saved(email, password, cred_rev)
-            else:
-                await self._retry_due()
+                await self._settle_orphan_finish(creds_checked=True)
+                if self.orphan_marker:
+                    await self._reconcile_orphan()
+                return
+            if await self._settle_orphan_finish(creds_checked=True):
+                return
+            if self.orphan_marker:
+                await self._reconcile_orphan()
+                return
+            await self._retry_due()
 
-    async def _settle_orphan_finish(self):
+    async def _settle_orphan_finish(self, creds_checked):
         """The finishing bound: finishing is owned by a live finish task. With none running (it ended, was
-        cancelled or never started), the next 60 s poll leaves finishing, so nothing stays on finishing longer
-        than the finish task itself plus one poll. A pending marker means the write's outcome is unknown: it is
-        reconciled from the vault as at a restart; otherwise the card goes back to Send code."""
+        cancelled or never started), the next 60 s poll leaves finishing, whether or not the credentials could
+        be read, so nothing stays on finishing longer than the finish task itself plus one poll. A pending
+        marker means the write's outcome is unknown: it is reconciled from the vault only once the current
+        credentials have been read and applied (``creds_checked``), else held for a later poll."""
         if self.state() != "finishing" or self.tapping:
             return False
         if self.finish_task is not None and not self.finish_task.done():
             return False
         log.info("finishing with no finish task: settling it")
         self.finish_id = None
-        if self.store.data.get("pending"):
-            await self._reconcile_pending(self.acct.get("cred_rev") or "")
-            if self.state() != "finishing":
-                return True
         self.token = None
+        if self.store.data.get("pending"):
+            self.orphan_marker = True
+            if creds_checked:
+                await self._reconcile_orphan()
+                if self.state() == "ok":
+                    return True
         self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
                     last_error="finish_failed")
         return True
+
+    async def _reconcile_orphan(self):
+        """An orphaned finish's pending marker, checked against the credentials just applied: the write landed
+        for these credentials → ok on it; it didn't, or it belongs to other credentials → the marker goes and
+        the card stays on Send code (a tap caused the finish: no push). A failed record read keeps it held."""
+        marker = self.store.data.get("pending")
+        if not marker:
+            self.orphan_marker = False
+            return
+        if self.finish_task is not None and not self.finish_task.done():
+            return   # a new finish owns the account now; it replaces the marker when it saves
+        if marker.get("name") != self.record_name:
+            # Written for other credentials (the record name pins the email and password): never used.
+            self.orphan_marker = False
+            self.store.commit(lambda d: d.__setitem__("pending", None))
+            return
+        try:
+            rec = await asyncio.to_thread(self.vault.record, marker["name"])
+        except _vault.Unsupported:
+            self.unavailable = True
+            return
+        except Exception as exc:
+            log.info("session record read failed: %s", type(exc).__name__)
+            return
+        if not self._record_current(rec) or self.tapping:
+            return   # credentials moved since they were applied, or a tap is running: a later poll decides
+        self.orphan_marker = False
+        self.store.commit(lambda d: d.__setitem__("pending", None))
+        if self.state() not in ("finishing", "needs_mfa"):
+            return   # the account moved on (a tap or a sign-in): the old finish's token isn't used
+        token = self._token_from(rec)
+        rev = rec.rev or 0
+        if token and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"])) or rev > marker["rev"]):
+            self.token = token
+            self._set(rev=rev)
+            self._enter("ok", by_tap=True)
+            if self.on_token is not None:
+                await self.on_token(token)
+
+    def _record_current(self, rec):
+        """The vault record was read under the credentials applied now (its cred_rev, when the hub reports one,
+        is the one this account runs on): a token from it may be used (review r10 item 1)."""
+        rev = getattr(rec, "cred_rev", None)
+        return not rev or rev == (self.acct.get("cred_rev") or "")
 
     async def _retry_due(self):
         """The recovery point, run by every 60 s poll with unchanged credentials (no edit or restart needed,
@@ -457,6 +516,7 @@ class Account:
     def _reset_for_new_creds(self, cred_rev):
         self.cred_gen += 1
         self.retry_auto = False
+        self.orphan_marker = False
         self.retry_reason = self.retry_allow = self.retry_resume = self.signin_unsaved = None
 
         def mut(d):
@@ -531,6 +591,12 @@ class Account:
             log.info("session record read failed: %s", type(exc).__name__)
             self.retry_resume = "resume"
             return
+        if not self._record_current(rec):
+            # The vault's credentials moved after these were applied (review r10 item 1): no token from it and no
+            # sign-in; the next poll applies the new credentials first.
+            log.info("session record from other credentials: waiting for the next poll")
+            self.retry_resume = "resume"
+            return
         token = self._token_from(rec)
         if token:
             self.token = token
@@ -553,6 +619,9 @@ class Account:
             # Still save_lost (nothing to tap); the next poll reads it again.
             log.info("session record read failed: %s", type(exc).__name__)
             self.retry_resume = "resume"
+            return
+        if not self._record_current(rec):
+            self.retry_resume = "resume"   # other credentials: the next poll applies them first
             return
         token = self._token_from(rec)
         lost_rev = self.acct.get("lost_rev")
@@ -1452,9 +1521,15 @@ class Account:
 
     def _finish_current(self, cred_rev, cred_gen, fid):
         """The finish still belongs to the account, credentials and tap that started it (checked before the
-        exchange, before the save and on every save retry)."""
-        return (cred_gen == self.cred_gen and cred_rev == (self.acct.get("cred_rev") or "")
-                and self.state() == "finishing" and fid is not None and fid == self.finish_id)
+        exchange)."""
+        return self._finish_owned(cred_gen, fid) and cred_rev == (self.acct.get("cred_rev") or "")
+
+    def _finish_owned(self, cred_gen, fid):
+        """The finish still belongs to the account and tap that started it, whatever save it is fenced to:
+        once GE has handed over the token, a save of the same values is handled by one fenced write against
+        the new save (review r10 item 3); new values bump cred_gen."""
+        return (cred_gen == self.cred_gen and self.state() == "finishing"
+                and fid is not None and fid == self.finish_id)
 
     def _abandon_finish(self, cred_gen, fid):
         """A finish whose credentials were saved again (same account) mid-way: nothing is exchanged or
@@ -1475,7 +1550,7 @@ class Account:
                     token, paused = await self._exchange(att, auth_code, location, started)
                     if paused:
                         return
-                if not self._finish_current(cred_rev, cred_gen, fid):
+                if not self._finish_owned(cred_gen, fid):
                     return self._abandon_finish(cred_gen, fid)
                 if not token:
                     self._enter("needs_mfa", reason=self.acct.get("mfa_reason") or "first", by_tap=True,
@@ -1522,15 +1597,21 @@ class Account:
             "name": self.record_name, "rev": rev, "cred_rev": cred_rev, "fp": fingerprint(key, token),
             "occurrence_id": None, "save_until": until}))
         self.token = token
+        self.orphan_marker = False
         delay = 2
         first_fail = None
         while True:
-            if fid is not None and not self._finish_current(cred_rev, cred_gen, fid):
+            if fid is not None and not self._finish_owned(cred_gen, fid):
                 self.store.commit(lambda d: d.__setitem__("pending", None))
                 return self._abandon_finish(cred_gen, fid)
             if cred_gen != self.cred_gen:
                 return
-            res = await self._write_token(token, cred_rev)
+            if cred_rev != (self.acct.get("cred_rev") or ""):
+                # A poll applied a same-value save during the exchange or the backoff: the write would be
+                # refused, so go straight to the one write against the new save.
+                res = "cred_changed"
+            else:
+                res = await self._write_token(token, cred_rev)
             if res == "ok":
                 return await self._finish_saved(token)
             if res == "cred_changed":
@@ -1648,6 +1729,9 @@ class Account:
             self.retry_resume = "pending"   # the marker stays; the next poll reconciles it
             return True
         rev = rec.rev or 0
+        if not self._record_current(rec):
+            self.retry_resume = "pending"   # other credentials: the marker waits for the next poll
+            return True
         if rec.value and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"]))
                           or rev > marker["rev"]):
             self.store.commit(lambda d: d.__setitem__("pending", None))
