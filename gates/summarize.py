@@ -9,20 +9,33 @@ import sys
 
 run = pathlib.Path(sys.argv[1])
 MB = 2 ** 20
-MEMORY_MB = 128
+CAP_MB = 96   # the candidate's verified cap (0.1.0b2, #592 ruling): G-mem's ceiling is 75 % of it (72 MiB)
 MODE = (run / "mode.txt").read_text().strip() if (run / "mode.txt").exists() else run.name.rsplit("-", 1)[-1]
 MODES = ("dry", "recorded")
 RECORDED_OUTAGE_S = 300   # plan §5.3 Recorded: the broker down for >= 5 min across the finish, replay x1
 RECORDED_SPAN_S = 2 * 3600
-HUB_ROWS = 30   # hubeval.py's PASS/FAIL rows (admit 2, fresh 5, crash 7, accept 6, mfa 10): all present and PASS
-try:  # the manifest's limit when the run dir has it
-    _m = json.loads((run / "extra" / "bdh-app.json").read_text())
-    MEMORY_MB = int(_m.get("memory_mb") or (_m.get("manifest") or {}).get("memory_mb") or MEMORY_MB)
-except (OSError, ValueError, TypeError):
-    pass
+# hubeval.py's PASS/FAIL rows, each exactly once and PASS (an unknown, missing or repeated id fails); the INFO rows
+# are evidence only.
+HUB_EXPECTED = (
+    "admit-sensor", "admit-unbound",
+    "fresh-asleep", "fresh-offline", "fresh-silent", "fresh-removed", "fresh-outage",
+    "crash-before", "crash-after", "crash-disconnect", "crash-rebind", "crash-accepted", "crash-phonededupe",
+    "crash-hubrestart",
+    "accept-entry", "accept-savefirst", "accept-stalled", "accept-tapfirst-newpw", "accept-tapfirst-same",
+    "accept-pushes",
+    "mfa-entry", "mfa-stalledsend", "mfa-notlan", "mfa-savefirst", "mfa-tapfirst", "mfa-stalledverify",
+    "mfa-wrongcode", "mfa-goodcode", "mfa-pushes", "mfa-sweep",
+    "lock-overlap")
+HUB_INFO = ("fresh-hubrestart", "crash-unit")
 lines = []
 if MODE not in MODES:
     lines.append(f"{'mode':<10} FAIL  unknown mode {MODE!r} (dry or recorded): no gate is judged")
+try:  # the candidate's manifest must exist and carry the verified cap; no fallback
+    _m = json.loads((run / "extra" / "bdh-app.json").read_text())
+    MANIFEST_MB = _m.get("memory_mb") or (_m.get("manifest") or {}).get("memory_mb")
+except (OSError, ValueError, TypeError, AttributeError):
+    MANIFEST_MB = None
+MEMORY_MB = CAP_MB
 
 
 def t0_epoch():
@@ -102,6 +115,11 @@ mounts = {m.get("Destination") for m in json.loads((run / "app_inspect.json").re
     if (run / "app_inspect.json").exists() else set()
 diff = [d for d in raw if d.strip() and d.strip() not in DOCKER_MADE and d.split(" ", 1)[-1] not in mounts]
 inspect = json.loads((run / "app_inspect.json").read_text())[0] if (run / "app_inspect.json").exists() else {}
+_cmem = (inspect.get("HostConfig") or {}).get("Memory")
+gate("G-cap", MANIFEST_MB == CAP_MB and _cmem == CAP_MB * MB,
+     f"manifest memory_mb {MANIFEST_MB if MANIFEST_MB is not None else 'missing'}, container HostConfig.Memory "
+     f"{_cmem / MB if _cmem else 'missing'} MiB (both must be the verified cap {CAP_MB}; G-mem ceiling "
+     f"{0.75 * CAP_MB:.0f} MiB)")
 ro = (inspect.get("HostConfig") or {}).get("ReadonlyRootfs")
 app_log = (run / "app.log").read_text(errors="replace") if (run / "app.log").exists() else ""
 fs_errors = re.findall(r"Read-only file system|No space left|Errno 28|PermissionError|Errno 13", app_log)
@@ -185,26 +203,35 @@ def at(iso):
     return datetime.datetime.fromisoformat(iso).timestamp()
 
 
-# Recorded mode is the plan's run only: replay x1 (the fake's own speed and the run's header agree) and an
-# observed broker outage of >= 300 s (gate.log, stop to back) with the replay's finish (0x2000=04) inside it.
+# Recorded mode is the plan's run only: replay x1 (the fake's own speed and the run's header agree) and a broker
+# outage of >= 300 s with the replay's finish (0x2000=04) inside it. The window is outage.json's (run_gates.sh):
+# from the stop confirmed by docker inspect (Running false) to the moment docker start is called, not from before
+# the stop request to health back. A missing or unconfirmed outage.json fails.
 params = json.loads((run / "params.json").read_text()) if (run / "params.json").exists() else {}
 _hdr = re.search(r"mode (\w+) \(speed x([\d.]+), broker stop (\d+)s",
                  (run / "gate.log").read_text(errors="replace") if (run / "gate.log").exists() else "")
 finish_ev = [e["at"] for e in stats.get("events") or [] if re.match(r"delta t=\S+ \S+ 0x2000=04\b", e["what"])]
-outage = (back - stopped) if back and stopped else None
+try:
+    ow = json.loads((run / "outage.json").read_text())
+except (OSError, ValueError):
+    ow = {}
+w0, w1 = ow.get("stop_confirmed"), ow.get("start_called")
+win_ok = (isinstance(w0, (int, float)) and isinstance(w1, (int, float)) and ow.get("running_after_stop") is False
+          and w0 < w1)
+outage = round(w1 - w0, 1) if win_ok else None
+in_win = win_ok and len(finish_ev) == 1 and w0 <= finish_ev[0] <= w1
 _speeds = {stats.get("speed"), float(_hdr.group(2)) if _hdr else None}
 if "speed" in params:
     _speeds.add(params["speed"])
 outage_detail = (f"replay speed fake {stats.get('speed')}, header {_hdr and _hdr.group(2)}, params {params.get('speed')}; "
-                 f"broker down {outage} s observed (stopped {stopped}, back {back}); finish (0x2000=04) at "
-                 f"{finish_ev or 'none'}")
+                 f"outage.json {ow or 'missing'}: broker down {outage} s from the confirmed stop "
+                 f"({hms(w0) if win_ok else '?'}) to the restart ({hms(w1) if win_ok else '?'}); finish (0x2000=04) "
+                 f"at {finish_ev or 'none'}")
 if MODE == "recorded":
-    gate("G-outage", _speeds == {1.0} and outage is not None and outage >= RECORDED_OUTAGE_S
-         and len(finish_ev) == 1 and stopped <= finish_ev[0] <= back,
-         outage_detail + f" (needs x1, >= {RECORDED_OUTAGE_S} s, the finish inside the outage)")
+    gate("G-outage", _speeds == {1.0} and outage is not None and outage >= RECORDED_OUTAGE_S and in_win,
+         outage_detail + f" (needs x1, >= {RECORDED_OUTAGE_S} s, the finish inside the window)")
 else:
-    gate("G-outage", None if outage is not None and finish_ev and stopped <= finish_ev[0] <= back else False,
-         outage_detail + " (dry: the finish must fall inside the outage)")
+    gate("G-outage", True if in_win else False, outage_detail + " (dry: the finish must fall inside the window)")
 pushes = [(c, ok) for c, op, ok in entries if op == "alerts.push"]
 after_ok = [c for c, ok in pushes if ok and back and at(c) >= back - 1]
 gate("G-finish", back is not None and len(after_ok) == 1 and len(pushes) == 1,
@@ -235,9 +262,19 @@ if MODE == "dry":
          f"freshness) from the image's own site-packages: {' | '.join(am.strip().splitlines()[-4:]) or 'missing'}")
     hs = (run / "hub" / "summary.txt").read_text() if (run / "hub" / "summary.txt").exists() else ""
     rows_h = [l for l in hs.splitlines() if re.match(r"\S+\s+(PASS|FAIL|INFO) ", l)]
-    gate("hub-mode", bool(rows_h) and not any(" FAIL " in l for l in rows_h)
-         and sum(" PASS " in l for l in rows_h) == HUB_ROWS,
-         f"{sum(' PASS ' in l for l in rows_h)}/{HUB_ROWS} PASS, {sum(' FAIL ' in l for l in rows_h)} FAIL (hub/summary.txt)"
+    seen = {}
+    for l in rows_h:
+        rid, verdict = l.split()[0], l.split()[1]
+        seen.setdefault(rid, []).append(verdict)
+    missing = [i for i in HUB_EXPECTED if i not in seen]
+    dup = sorted(i for i, v in seen.items() if len(v) > 1)
+    unknown = sorted(i for i in seen if i not in HUB_EXPECTED and i not in HUB_INFO)
+    info_bad = sorted(i for i in HUB_INFO if i in seen and seen[i] != ["INFO"])
+    not_pass = [i for i in HUB_EXPECTED if i in seen and seen[i] != ["PASS"]]
+    gate("hub-mode", bool(rows_h) and not (missing or dup or unknown or info_bad or not_pass),
+         (f"{sum(seen.get(i) == ['PASS'] for i in HUB_EXPECTED)}/{len(HUB_EXPECTED)} expected ids PASS once; "
+          f"missing {missing or 'none'}, repeated {dup or 'none'}, unknown {unknown or 'none'}, not PASS "
+          f"{not_pass or 'none'}, INFO rows not INFO {info_bad or 'none'} (hub/summary.txt)")
          if rows_h else "missing hub/summary.txt")
     lines.extend("  " + l for l in rows_h)
 elif MODE == "recorded":

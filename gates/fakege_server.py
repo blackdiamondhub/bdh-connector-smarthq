@@ -17,7 +17,9 @@ Hub-mode stage (gates/hub_stage.sh) controls:
 - POST /set?mac=&erd=&value=   change one ERD and publish the delta on every open socket;
 - POST /silence?mac=&on=1|0    leave that machine's snapshot requests unanswered;
 - POST /wss?r=503&n=N          queue N replies to /v1/websocket (the vendor outage); /wss?clear=1 empties it;
-- POST /ntfy/<topic>           the stack hub's ntfy server: each phone push the hub sends, kept in /stats "ntfy".
+- POST /ntfy/<topic>           the stack hub's ntfy server: each phone push the hub sends, kept in /stats "ntfy";
+- POST /stall_code?on=1        hold the next code grant (/oauth2/token, authorization_code) until
+                               /stall_code?release=1, or STALL_MAX_S as a safety (noted "auto", the L1 gate fails).
 The fake is imported from the image under test's own package (run_gates.sh copies it out of the image).
 """
 import argparse
@@ -58,6 +60,9 @@ class GateGE(fakege.FakeGE):
         self.template = {k: dict(v) for k, v in self.erds[self.items[0]["mac"]].items()}
         self.silenced = set()
         self.ntfy = []
+        self.stall_code = None     # an asyncio.Event while the next code grant is to be held
+
+    STALL_MAX_S = 8                # under the connector's 10 s exchange timeout
 
     def note(self, what):
         self.events.append({"at": round(time.time(), 3), "what": what})
@@ -85,6 +90,14 @@ class GateGE(fakege.FakeGE):
             kind = "refresh_grants" if "grant_type=refresh_token" in body else "code_grants"
             self.stats[kind] += 1
             self.note(kind)
+            if kind == "code_grants" and self.stall_code is not None:
+                ev, self.stall_code = self.stall_code, None
+                self.note("code_grant held")
+                try:
+                    await asyncio.wait_for(ev.wait(), self.STALL_MAX_S)
+                    self.note("code_grant released by control")
+                except asyncio.TimeoutError:
+                    self.note("code_grant released auto")
         if request.path == "/oauth2/g_authenticate":
             self.stats["password_posts"] += 1
             self.note(f"password_post callback={self.callback}")
@@ -303,6 +316,16 @@ def control_app(ge):
         ge.note(f"ntfy {row['title']}")
         return web.json_response({"id": len(ge.ntfy)})
 
+    async def stall_code(request):
+        if request.query.get("on") == "1":
+            ge.stall_code = asyncio.Event()
+            ge._held = ge.stall_code
+            ge.note("stall_code armed")
+        elif request.query.get("release") == "1" and getattr(ge, "_held", None) is not None:
+            ge._held.set()
+            ge._held = None
+        return web.json_response({"armed": ge.stall_code is not None})
+
     async def stats(request):
         return web.json_response({"stats": dict(ge.stats), "hosts": dict(ge.hosts), "open_sockets": len(ge.sockets),
                                   "refresh_queue": list(ge.refresh), "ntfy": ge.ntfy,
@@ -322,6 +345,7 @@ def control_app(ge):
     app.router.add_post("/ws_redirect", ws_redirect)
     app.router.add_post("/callback", callback)
     app.router.add_post("/refresh", refresh)
+    app.router.add_post("/stall_code", stall_code)
     app.router.add_post("/ntfy/{topic}", ntfy)
     app.router.add_get("/stats", stats)
     return app

@@ -9,9 +9,10 @@ Everything runs on the exact image under test (by digest for D); nothing is impo
 | app mode (`app_mode.sh`) | the app-mode replay inside the candidate container |
 | hub stage A | G-admit through the stack: an undeclared sensor value is rejected by the real broker; an event on an unbound machine sends no report and no push |
 | hub stages B-C | §3.3 freshness matrix (asleep, list offline, running and silent, removed) and the vendor outage |
-| hub stage D | §4.4 connector crash/handoff (before and after commit, broker down, disconnect, new binding); D3/D4 show the held pop-up row in `/data` before the disconnect |
+| hub stage D | §4.4 connector crash/handoff (before and after commit, broker down, disconnect, new binding); D3/D4 identify the injected finish's pop-up row in `/data` (its key, the old binding_gen, created after the finish) before the disconnect, then show that exact row dropped, never sent, with no `alerts.push` call at all |
 | hub stage G | §4.4 the hub accepts and the connector dies before recording it: pop-up (in_flight = shown), phone deduped by the hub, phone across a hub restart (one duplicate) |
-| hub stages E-F | §1.7.4 Accept and §1.8.6 MFA lifetimes, with MFA enabled in the fake GE: stalled Accept/Send/Verify, save-first, and tap-first races where the save provably overlaps the held tap (new password and same value) |
+| hub stages E-F | §1.7.4 Accept and §1.8.6 MFA lifetimes, with MFA enabled in the fake GE: stalled Accept/Send/Verify, save-first, and tap-first races where the save provably overlaps the held tap (new password and same value) and the vendor POST lands before the save's commit (observed on the transaction side) |
+| hub stage L1 | lock overlap (inside F8): tab A's code exchange is stalled by the fake; tab B's Verify holds the install row; when the stall is released, A's fenced vault write blocks on B's row lock; B answers `error` 1.5-4 s after that blocked wait starts, with no vendor request; A's write lands and A signs in |
 
 This directory is **not** part of the connector:
 - `pyproject.toml` packages only `smarthq*` (`gates*` is excluded) and `MANIFEST.in` prunes it.
@@ -35,9 +36,14 @@ MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
 - `MODE=recorded` runs the replay x1, stops the broker for 300 s and lasts at least 2 h. The memory cap is
   decided from its `mem-band` line. It refuses to start (exit 2) without a `@sha256:` digest ref, or with
   `SPEED` other than 1, `BROKER_STOP_S` under 300 or `DURATION_S` under 7200.
-- One run per host: `run_gates.sh` takes `flock` on `GATE_LOCK` (default `/tmp/bdh-smarthq-gates.lock`) before the
-  preflight and holds it through cleanup. A second run exits 3 and touches nothing. A standalone
-  `cleanup.sh` also needs the lock (exit 3 while a run holds it).
+- One run per host: `run_gates.sh` takes `flock` on the fixed `/tmp/bdh-smarthq-gates.lock` before the
+  preflight and holds it (fd 9) through cleanup. The stack uses fixed names, so the lock path is fixed too:
+  `GATE_LOCK` set to any other path exits 2. A second run exits 3 and touches nothing. `cleanup.sh` always
+  needs `flock` to succeed: called from a run it re-locks the run's own inherited fd 9 (same open file); a
+  standalone call, an fd 9 on another file or on a second open of the lock file, or `GATE_LOCK_HELD=1` gets
+  exit 3 while a run holds the lock.
+- Phase 5 stops the hub 30 s before the finish, confirms the stop with `docker inspect` (Running=false), and
+  writes `outage.json` (`stop_confirmed`, `running_after_stop`, `start_called`) just before `docker start`.
 - `run_gates.sh` exits with `summarize.py`'s status: 0 only for `RESULT PASS`, 1 for any FAIL, 2 for a bad mode.
 - A dry run takes about 2.5 h including app mode and the hub stage. `APP_MODE=0` / `HUB_STAGE=0` skip them;
   `KEEP_STACK=1` leaves the stack up for debugging.
@@ -70,8 +76,19 @@ MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
 - **Held races (E3, E4, F5).** `held_race` pauses the app, starts the tap with a hook that writes a file
   when the hub calls the app (install row locked, request in flight), and loads the Settings form. Only when
   both are ready does the save POST start; the harness then sees it waiting on the row lock in
-  `pg_stat_activity` and releases the app. `hubeval` checks the order hold < go <= save POST < tap returned <
-  save returned.
+  `pg_stat_activity` and releases the app. `hubeval` checks the order hold < go <= save POST < tap returned.
+  The save's commit is observed on the transaction side: `hubmode.save` wraps `vault.set_secret` and
+  `connection.commit` for the POST, and records the vault write and the first commit after it. The tap's
+  vendor POST (terms for E3/E4, B for F5) must land before that commit starts, not merely before the save's
+  response (a POST between the commit and the response fails).
+- **Lock overlap (L1).** At F8's code stage the harness draws tab B's challenge (slot `l`), starts a
+  `lockwatch` (pg_stat_activity every 50 ms: sessions waiting on a lock on `broker_appinstall`) and B's tap,
+  which waits for a go file. The fake holds the next code grant (`/stall_code`, auto-release after 8 s,
+  which fails the gate); A taps Verify (finishing). Once the fake reports `code_grant held`, B goes and is
+  held at its dispatch with the install row locked; the harness releases the grant. A's vault write then
+  waits on B's row lock; `hubeval` picks that wait (the last lock wait before the vault record's update),
+  and requires B's `error` 1.5-4 s after the wait began, no GE account call in B's window, the record's
+  revision up after the wait, and A ok.
 - **Stalled worker (E2, F2, F6).** D has no stall hook, so the whole app container is paused past the hub's
   timeout; `secrets_set` stalls and spoken delivery are proven in app mode (ruling on #592).
 - **Network faults (D3/D4, G).** `net.Dockerfile` builds a local iptables helper that joins the app's network
@@ -100,13 +117,23 @@ MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
 - G-egress: every report row is an allowlisted GE host on 443, the gateway log runs from boot, and it
   has no refused CONNECT and no attempt at the foreign callback host.
 - audit and app log: missing or empty fails.
-- G-outage (recorded): the replay speed is 1.0 in the fake's stats, the gate log and `params.json`; the broker
-  outage observed in the log is at least 300 s; and the finish falls inside it.
+- G-outage: the window is `outage.json`'s, from the confirmed stop to the restart call (not from the stop
+  request to health back); missing or unconfirmed fails, and the finish must fall inside it. Recorded mode
+  also needs the replay speed 1.0 in the fake's stats, the gate log and `params.json`, and a window of at
+  least 300 s.
+- G-cap: the candidate's manifest (`extra/bdh-app.json`) must exist with `memory_mb` 96, the verified cap,
+  and the app container's `HostConfig.Memory` must be 96 MiB. G-mem's ceiling is 75 % of 96 (72 MiB); there
+  is no fallback cap.
 - An unknown mode is a FAIL line and exit 2.
-- Dry mode also needs app mode (rc 0) and the hub stage (all 30 rows PASS).
-- `selftest.py --dry <run> --recorded <run>` mutates copies of real runs (one broken piece of evidence each,
-  including a FAIL end spec, x4 replay or a 60 s stop in recorded mode, and a bad mode) and checks both the
-  summary line and a non-zero exit; it also checks the run_gates/cleanup refusals (exit 2/3, no run dir).
+- Dry mode also needs app mode (rc 0) and the hub stage: each of the 31 expected row ids exactly once and
+  PASS; a missing, repeated or unknown id fails (the two INFO rows must stay INFO).
+- `selftest.py --dry <run> --recorded <run>` mutates copies of real runs (one broken piece of evidence each)
+  and checks both the summary line and a non-zero exit. Summary-level cases include a FAIL end spec, x4 or a
+  60 s window in recorded mode, a missing or unconfirmed `outage.json`, the finish outside the window, a
+  missing or 128 MB manifest, a 128 MiB container, and hub ids missing, repeated or unknown. Hub-level cases
+  edit `hub/steps.txt`, re-run `hubeval.py` and must also fail their own row (D3/D4 row identity and denied
+  pushes, E3/E4/F5 vendor POST between the commit and the response or no commit observed, L1 timing, landing,
+  vendor call, wait, auto release, hold). It also checks the run_gates/cleanup refusals and lock handling.
 
 ## The supervisor overlay (gate-test image)
 

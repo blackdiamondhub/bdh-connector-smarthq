@@ -8,12 +8,14 @@ id=${1:?usage: cleanup.sh <run id> [catalog pid file]}
 case "$id" in gate-*) ;; *) echo "not a gate run id: $id" >&2; exit 2 ;; esac
 f="label=org.blackdiamondhub.gate-run=$id"
 pidf=${2:-$HOME/smarthq-gates/hub/tests/e2e/.work/catalog.pid}
-# Never while a run is going: run_gates.sh holds the host lock from before its preflight until after its own
-# cleanup (and passes GATE_LOCK_HELD=1 to this script); a standalone call has to get the lock first.
-if [ "${GATE_LOCK_HELD:-0}" != 1 ]; then
-    exec 9>"${GATE_LOCK:-/tmp/bdh-smarthq-gates.lock}"
-    flock -n 9 || { echo "REFUSING: a gate run is in progress (lock ${GATE_LOCK:-/tmp/bdh-smarthq-gates.lock}); nothing removed" >&2; exit 3; }
+# Never while another run is going. The lock is fixed (/tmp/bdh-smarthq-gates.lock). Called from run_gates.sh, this
+# inherits that run's fd 9 on the lock file, and re-locking the same open file succeeds; a standalone call opens
+# the lock itself. Either way flock must succeed: a flag in the environment proves nothing.
+LOCK=/tmp/bdh-smarthq-gates.lock
+if [ "$(readlink /proc/$$/fd/9 2>/dev/null)" != "$LOCK" ]; then
+    exec 9>"$LOCK"
 fi
+flock -n 9 || { echo "REFUSING: a gate run is in progress (lock $LOCK); nothing removed" >&2; exit 3; }
 c=$(docker ps -aq --filter "$f")
 [ -z "$c" ] || { echo "containers: $(docker inspect -f '{{.Name}}' $c | tr -d / | tr '\n' ' ')"; docker rm -f $c >/dev/null; }
 n=$(docker network ls -q --filter "$f")

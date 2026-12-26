@@ -165,19 +165,44 @@ def no_row(label, kind, typ, delivery):
     return not any(r[0] == kind and r[1] == typ and r[2] == delivery for r in rows_of(label))
 
 
-row("crash-disconnect", "§4.4 disconnect between the finish and the send: the pop-up row is stored and held in /data "
-    "before the disconnect, then dropped without a send",
-    lambda: S("D3.block")["rules"] >= 1 and has_row("D3.held", "popup", "done", "popup", "pending")
-    and "off" in S("D3.off") and S("D3.unblock")["rules"] == 0 and ops("D3.ops", "alerts.push:ok") == 0
-    and no_row("D3.after", "popup", "done", "popup") and S("D3.relisten")["outcomes"],
-    lambda: f"held {rows_of('D3.held')}; after {rows_of('D3.after')}; ops {S('D3.ops')['counts']}")
-row("crash-rebind", "§4.4 disconnect -> connect (same key, new binding_gen) while held: the row is stored before, "
-    "then dropped, nothing to the new binding",
-    lambda: S("D4.block")["rules"] >= 1 and has_row("D4.held", "popup", "done", "popup", "pending")
-    and S("D4.on")["gen"] != S("D4.off")["gen"] and S("D4.unblock")["rules"] == 0
-    and ops("D4.ops", "alerts.push:ok") == 0 and no_row("D4.after", "popup", "done", "popup"),
-    lambda: f"gen {S('D4.off')['gen']} -> {S('D4.on')['gen']}; held {rows_of('D4.held')}; after "
-            f"{rows_of('D4.after')}; ops {S('D4.ops')['counts']}")
+def held_row(L):
+    """The pop-up row of the injected finish (review item 3): pending, key popup:done:<serial>:<candidate>, for the
+    machine then turned off, with the binding_gen of the binding turned off, created after the injected finish.
+    Exactly one such row, else None."""
+    off, t = S(f"{L}.off"), S(f"{L}.finish")["t"]
+    hits = [r for r in rows_of(f"{L}.held") if len(r) >= 9 and r[0] == "popup" and r[1] == "done"
+            and r[2] == "popup" and r[3] == "pending" and r[5].startswith(f"popup:done:{off['local_id']}:")
+            and r[6] == off["local_id"] and r[7] == off["gen"] and r[8] is not None and r[8] >= t - 1]
+    return hits[0] if len(hits) == 1 else None
+
+
+def dropped(L):
+    """The held row's key is gone from the outbox and was never sent; no alerts.push at all (allowed or denied)."""
+    h, after = held_row(L), S(f"{L}.after")
+    return (h is not None and after["read"] and not any(r[5] == h[5] for r in after["rows"] if len(r) >= 6)
+            and h[5] not in after["sent"] and ops(f"{L}.ops", "alerts.push:ok") == 0
+            and ops(f"{L}.ops", "alerts.push:denied") == 0)
+
+
+def pushes_any(L):
+    return {k: v for k, v in S(f"{L}.ops")["counts"].items() if k.startswith("alerts.push")}
+
+
+row("crash-disconnect", "§4.4 disconnect between the finish and the send: the injected finish's pop-up row (its key, "
+    "the old binding_gen) is stored and held in /data before the disconnect, then dropped (not sent) with no "
+    "alerts.push call",
+    lambda: S("D3.block")["rules"] >= 1 and dropped("D3") and S("D3.unblock")["rules"] == 0
+    and S("D3.relisten")["outcomes"],
+    lambda: f"held {held_row('D3') and held_row('D3')[5:8]} (off gen {S('D3.off')['gen']}); after keys "
+            f"{[r[5] for r in rows_of('D3.after')]}; alerts.push {pushes_any('D3') or 'none'}")
+row("crash-rebind", "§4.4 disconnect -> connect (same key, new binding_gen) while held: the injected finish's row "
+    "with the old binding_gen is stored before, then dropped (not sent), no alerts.push call, nothing for the new "
+    "binding",
+    lambda: S("D4.block")["rules"] >= 1 and S("D4.on")["gen"] != S("D4.off")["gen"] and dropped("D4")
+    and S("D4.unblock")["rules"] == 0
+    and not any(len(r) >= 8 and r[0] == "popup" and r[7] == S("D4.on")["gen"] for r in rows_of("D4.after")),
+    lambda: f"gen {S('D4.off')['gen']} -> {S('D4.on')['gen']}; held {held_row('D4') and held_row('D4')[5:8]}; "
+            f"after keys {[r[5] for r in rows_of('D4.after')]}; alerts.push {pushes_any('D4') or 'none'}")
 row("crash-accepted", "§4.4/#592: the hub accepts the pop-up, the connector crashes before recording it (row "
     "in_flight on disk): counted as shown after restart, never sent again",
     lambda: S("G1.arm")["rules"] >= 2 and S("G1.cut")["audit_seen"] is not None
@@ -210,20 +235,30 @@ def fake_terms(label):
     return notes(label, "POST /oauth2/terms/accept")
 
 
+def committed(save):
+    """The save's commit as observed on the transaction side (hubmode.save): (commit start, commit end), both
+    after its vault write and before its response; else None (missing evidence fails)."""
+    c0, c1, vs = save.get("commit_t0"), save.get("commit_t1"), save.get("vault_set_at")
+    if c0 is None or c1 is None or vs is None or not (save["t0"] <= vs <= c0 <= c1 <= save["t1"]):
+        return None
+    return c0, c1
+
+
 def race(L):
     """A held race (hub_stage.sh held_race): the tap was held at its dispatch with the install row locked, the
     save started only then and was seen waiting on that lock before the app was released; then the order
-    hold < go <= save POST < tap returned. The tap's GE work (checked by the rows) lands before the save returns; the
-    tap's own HTTP return may trail the save's, as its transaction (the row lock) ends before its response."""
+    hold < go <= save POST < tap returned, and the save's commit was observed on the transaction side."""
     r, tap, save = S(f"{L}.race"), S(f"{L}.tap"), S(f"{L}.save")
     ok = (r["held"] and r["ready"] and r["tx_lock"] >= 1 and r["tap_running"] and r["save_waiting"] >= 1
-          and r["save_running"] and save["go"] and save["status"] == 302
+          and r["save_running"] and save["go"] and save["status"] == 302 and committed(save) is not None
           and r["paused_at"] < tap["t0"] + 1 and r["hold_at"] - tap["t0"] < 8
           and r["hold_at"] < r["go_at"] <= save["t0"] + 0.5 and save["t0"] < tap["t1"] and save["t0"] < save["t1"])
+    c = committed(save)
     return ok, (f"held {r['held']}, row lock in tx {r['tx_lock']}, save waiting on the lock {r['save_waiting']} "
                 f"(seen +{round(r['seen_at'] - r['go_at'], 2)} s after go); save POST "
-                f"+{round(save['t0'] - r['hold_at'], 2)} s after the hold, returned "
-                f"+{round(save['t1'] - r['released_at'], 2)} s after the release")
+                f"+{round(save['t0'] - r['hold_at'], 2)} s after the hold, committed "
+                f"{'+' + str(round(c[0] - r['released_at'], 3)) + ' s after the release' if c else 'NOT OBSERVED'}, "
+                f"returned +{round(save['t1'] - r['released_at'], 2)} s after the release")
 
 
 row("accept-entry", "§1.7.4 a sign-in that lands on GE's terms: needs_terms with an Accept challenge",
@@ -244,9 +279,10 @@ row("accept-stalled", "§1.7.4/#592 Accept while the worker is stalled (exact D 
 
 
 def e_tapfirst(L):
-    tp, save = fake_terms(f"{L}.fake"), S(f"{L}.save")
+    """The tap's terms POST reached GE before the save's commit started (transaction side, not the response)."""
+    tp, c = fake_terms(f"{L}.fake"), committed(S(f"{L}.save"))
     return (race(L)[0] and S(f"{L}.tap")["outcome"] in ("accepted", "finishing") and len(tp) == 1
-            and tp[0]["at"] < save["t1"])
+            and c is not None and tp[0]["at"] < c[0])
 
 
 row("accept-tapfirst-newpw", "§1.7.4 tap before a save with a new password, the two overlapping: one terms POST, "
@@ -310,18 +346,19 @@ row("mfa-savefirst", "§1.8.6 save (new password) before the Send tap: stale, no
 
 def f5_ok():
     calls = ge_calls("F5.fake")
-    save = S("F5.save")
+    c = committed(S("F5.save"))
     b = [e for e in S("F5.fake") if e["what"].endswith("sendtotp/process")]
-    after = [e["what"] for e in S("F5.fake_all") if e["at"] > save["t1"] and e["what"] in ge_calls("F5.fake_all")]
+    after = [e["what"] for e in S("F5.fake_all") if c and e["at"] > c[1] and e["what"] in ge_calls("F5.fake_all")]
     return (race("F5")[0] and S("F5.tap")["outcome"] == "sent" and calls.count("password_post callback=ok") == 1
             and calls.count("GET /account/active/security/verify/options") == 1
             and calls.count("POST /account/active/security/verify/sendtotp") == 1 and len(b) == 1
-            and b[0]["at"] < save["t1"] and S("F5.p")["password_posts"] == S("F5.p")["before"] and not after
-            and S("F5.after")["state"] == "starting")
+            and c is not None and b[0]["at"] < c[0] and S("F5.p")["password_posts"] == S("F5.p")["before"]
+            and not after and S("F5.after")["state"] == "starting")
 
 
 row("mfa-tapfirst", "§1.8.6 Send tapped before a save with a new password, the two overlapping: one password "
-    "sign-in, chooser, A, B before the save returns; then nothing more from the old password; the new one waits for "
+    "sign-in, chooser, A, B before the save's commit (transaction side); then nothing more from the old password; "
+    "the new one waits for "
     "the daily limit (no password POST), then signs in to MFA by itself (no push) and reaches the code stage",
     lambda: f5_ok() and S("F5.aged")["running"] is False and S("F5.p2")["password_posts"] > S("F5.p2")["before"]
     and S("F5.mfa.done")["ok"] and S("F5b.tap")["outcome"] == "sent" and S("F5.code.done")["ok"],
@@ -350,6 +387,34 @@ row("mfa-sweep", "R9-1: the wrong code in no log, database, /data or reply",
     lambda: S("F9.sweep")["hits"] == [] and S("F9.sweep")["sql_bytes"] > 10000 and len(S("F9.sweep")["files"]) == 6,
     lambda: f"searched {S('F9.sweep')['files']} (sql {S('F9.sweep')['sql_bytes']} B, /data "
             f"{S('F9.sweep')['data_bytes']} B): hits {S('F9.sweep')['hits']}")
+
+
+def l1():
+    """L1 (lock overlap, #592 ruling): tab B held the install row while A's fenced vault write waited for it; B
+    answered error about 2 s after that wait began (no vendor request); A's write landed after B let go."""
+    r, b, w = S("L1.race"), S("L1.tap"), S("L1.watch")
+    before = {x[0]: x for x in S("L1.before")["records"]}
+    grew = [x for x in S("L1.after")["records"] if x[0] not in before or x[1] > before[x[0]][1]]
+    upd = max((x[2] for x in grew), default=None)
+    ws = [v for v in w["waits"].values() if v["first"] >= r["released_at"] - 0.1 and upd and v["last"] <= upd + 0.1]
+    W = max(ws, key=lambda v: v["last"]) if ws else None
+    rel = [e["what"] for e in S("F8.fake") if e["what"].startswith("code_grant released")]
+    in_b = [e["what"] for e in S("F8.fake") if b["t0"] <= e["at"] <= b["t1"] and e["what"] in ge_calls("F8.fake")]
+    return {"ok": (r["stalled_at"] is not None and rel == ["code_grant released by control"] and r["held"]
+                   and r["tx_lock"] >= 1 and r["b_running"] and r["stalled_at"] < r["go_at"] < r["hold_at"]
+                   < r["released_at"] and W is not None and b["outcome"] == "error"
+                   and 1.5 <= b["t1"] - W["first"] <= 4.0 and w["holder_seen_during_wait"] >= 1
+                   and not in_b and upd is not None and upd >= W["first"] and S("F8.ok.done")["ok"]),
+            "ev": (f"stall {rel}; B held {r['held']} (row lock in tx {r['tx_lock']}, running {r['b_running']}); "
+                   f"vault write waited from +{W and round(W['first'] - r['released_at'], 2)} s after the release; "
+                   f"B {b['outcome']} {W and round(b['t1'] - W['first'], 2)} s after the wait began; holder seen "
+                   f"during the wait {w['holder_seen_during_wait']}x; GE calls in B's window {in_b}; records written "
+                   f"{[x[0] for x in grew]} (+{W and upd and round(upd - W['first'], 2)} s after the wait began)")}
+
+
+row("lock-overlap", "L1 (#592): A's fenced vault write blocks on tab B's install-row lock; B returns error ~2 s after "
+    "the blocked wait starts (1.5-4 s) with no vendor request; A's write lands; A signs in",
+    lambda: l1()["ok"], lambda: l1()["ev"])
 print("\n".join(lines))
 fails = sum(1 for x in lines if " FAIL " in x)
 print(f"hub stage: {sum(1 for x in lines if ' PASS ' in x)} PASS, {fails} FAIL")

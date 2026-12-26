@@ -97,19 +97,23 @@ wait_audit() {  # <op> <since> <secs>: polls every 0.3 s; prints the epoch it wa
     done
     return 1
 }
-outbox_rows() {  # the store's outbox as [key kind, key type, delivery, state, attempts] (no ids, nothing else)
+outbox_rows() {  # the store's outbox as [key kind, key type, delivery, state, attempts, key, serial, binding_gen,
+    # created_at] plus "sent" (the store's last sent keys). Keys are the connector's own ids (serial + its
+    # candidate id), no account data.
     docker run --rm --label "org.blackdiamondhub.gate-run=$RUN_ID" -v "$DATA_VOL:/d:ro" alpine cat /d/smarthq.json 2>/dev/null \
         | python3 -c "
 import json, sys
 try:
     d = json.load(sys.stdin)
 except ValueError:
-    print(json.dumps({'read': False, 'rows': []})); sys.exit()
+    print(json.dumps({'read': False, 'rows': [], 'sent': []})); sys.exit()
 rows = []
 for i in d.get('outbox', []):
-    k = str(i.get('key', '')).split(':')
-    rows.append([k[0], k[1] if k[0] in ('popup', 'spoken', 'event') else '', i.get('delivery'), i.get('state'), i.get('attempts')])
-print(json.dumps({'read': True, 'rows': rows}))"
+    key = str(i.get('key', ''))
+    k = key.split(':')
+    rows.append([k[0], k[1] if k[0] in ('popup', 'spoken', 'event') else '', i.get('delivery'), i.get('state'),
+                 i.get('attempts'), key, i.get('serial'), i.get('binding_gen'), i.get('created_at')])
+print(json.dumps({'read': True, 'rows': rows, 'sent': [str(k) for k in d.get('sent', [])]}))"
 }
 wait_row() {  # <secs> <python predicate on r = [kind, type, delivery, state, attempts]>: poll the store until a row holds
     local end=$(( $(date +%s) + $1 )) o
@@ -304,9 +308,12 @@ ops D2.ops "$t"
 idle $M01; sleep 5
 # D3: disconnect between the finish and the send -> dropped. The broker is unreachable from the app (reset in
 # its namespace), so the finish is saved and its pop-up row held in /data (the strict reads fail); the row is
-# seen stored before the disconnect, then the broker comes back and the row goes without a send.
+# seen stored before the disconnect, then the broker comes back and the row goes without a send. The row is
+# identified by its key (serial + the finish's candidate id), its binding_gen (the binding then turned off)
+# and its creation after the injected finish; after: that key is neither pending nor in the sent keys.
 t=$(now); run_finish $M01
 step D3.block "{\"rules\": $(broker_block on)}"
+step D3.finish "{\"t\": $(now)}"
 finish $M01
 step D3.held "$(wait_row 60 "r[0] == 'popup' and r[1] == 'done' and r[3] == 'pending'")"
 hm D3.off off_direct '{"name": "Home Washer Dryer"}'
@@ -321,6 +328,7 @@ hm D4.serials serials
 serials=$(jget "$LAST" "['serials']" | python3 -c "import ast,json,sys; print(json.dumps(ast.literal_eval(sys.stdin.read())))")
 t=$(now); run_finish $M01
 step D4.block "{\"rules\": $(broker_block on)}"
+step D4.finish "{\"t\": $(now)}"
 finish $M01
 step D4.held "$(wait_row 60 "r[0] == 'popup' and r[1] == 'done' and r[3] == 'pending'")"
 hm D4.off off_direct '{"name": "Home Washer Dryer"}'
@@ -519,9 +527,43 @@ card_until F6.code 60 "d['state'] == 'needs_mfa' and d['stage'] == 'code' and d[
 # wrong code (spaces and CRLF around it), then the right one
 hm F7.card card '{"slot": "f"}'
 hm F7.tap tap '{"slot": "f", "action": "mfa_verify", "code": "wrong"}'
+# F8 + L1 (the lock-overlap gate, #592 ruling): the right code on tab A (slot g) while the fake holds the code
+# grant, so A's finish holds the account lock; tab B (slot l, drawn at the same code stage) taps Verify and is
+# held at its dispatch with the install row locked; then the grant is released, A's fenced vault write blocks on
+# B's row lock, B answers "error" about 2 s after that wait starts (nothing sent to GE), and A's write lands.
 hm F8.card card '{"slot": "g"}'
+hm L1.card card '{"slot": "l"}'
+hm L1.before secret_rev
+lw=/tmp/gate-hubmode/ready-L1w hf=/tmp/gate-hubmode/hold-L1 brf=/tmp/gate-hubmode/ready-L1 bgf=/tmp/gate-hubmode/go-L1
+docker exec bdh-e2e-hub rm -f "$lw" "$hf" "$brf" "$bgf"
+( hm L1.watch lockwatch "{\"secs\": 45, \"ready_file\": \"$lw\"}" >/dev/null ) &
+watchjob=$!
+( hm L1.tap tap "{\"slot\": \"l\", \"action\": \"mfa_verify\", \"code\": \"good\", \"hold_file\": \"$hf\", \"ready_file\": \"$brf\", \"go_file\": \"$bgf\"}" >/dev/null ) &
+ltapjob=$!
+end=$(( $(date +%s) + 60 ))
+while [ "$(date +%s)" -lt "$end" ] && ! { hub_file "$lw" && hub_file "$brf"; }; do sleep 0.2; done
+ctl "/stall_code?on=1" >/dev/null
 tT=$(now)
 hm F8.tap tap '{"slot": "g", "action": "mfa_verify", "code": "good"}'
+stalled=null end=$(( $(date +%s) + 15 ))
+while [ "$(date +%s)" -lt "$end" ]; do
+    stalled=$(fake_events_since "$tT" | python3 -c "import json,sys; e=[x['at'] for x in json.load(sys.stdin) if x['what']=='code_grant held']; print(e[0] if e else 'null')")
+    [ "$stalled" != null ] && break; sleep 0.2
+done
+go_at=$(now)
+docker exec bdh-e2e-hub touch "$bgf"
+held=false end=$(( $(date +%s) + 5 ))
+while [ "$(date +%s)" -lt "$end" ] && ! hub_file "$hf"; do sleep 0.1; done
+hub_file "$hf" && held=true
+sleep 0.5
+hold_at=$(docker exec bdh-e2e-hub cat "$hf" 2>/dev/null || echo null)
+tx_lock=$(psql_q "select count(*) from pg_locks l join pg_stat_activity a using (pid) where l.relation = 'broker_appinstall'::regclass and l.mode = 'RowShareLock' and a.state = 'idle in transaction'")
+btap_running=false; kill -0 $ltapjob 2>/dev/null && btap_running=true
+rel_at=$(now)
+ctl "/stall_code?release=1" >/dev/null
+step L1.race "{\"stalled_at\": $stalled, \"go_at\": $go_at, \"held\": $held, \"hold_at\": $hold_at, \"tx_lock\": ${tx_lock:-0}, \"b_running\": $btap_running, \"released_at\": $rel_at}"
+wait $ltapjob $watchjob
+hm L1.after secret_rev
 card_until F8.ok 120 "d['state'] == 'ok'"
 step F8.fake "$(fake_events_since "$tT")"
 ops F.ops "$tF"

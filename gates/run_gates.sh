@@ -56,15 +56,19 @@ else
     SPEED=${SPEED:-4}; BROKER_STOP_S=${BROKER_STOP_S:-60}; DURATION_S=${DURATION_S:-0}; EXPIRES_S=${EXPIRES_S:-420}
 fi
 # One run per host, from before the preflight until after cleanup: fd 9 holds the lock for this shell's whole
-# life (the EXIT trap included); children that outlive a step (the stack's catalog server) get it closed.
-GATE_LOCK=${GATE_LOCK:-/tmp/bdh-smarthq-gates.lock}
-exec 9>"$GATE_LOCK"
+# life (the EXIT trap included); children that outlive a step (the stack's catalog server) get it closed. The stack
+# uses fixed names, so the lock path is fixed too: a different GATE_LOCK would let two runs share the names.
+LOCK=/tmp/bdh-smarthq-gates.lock
+if [ -n "${GATE_LOCK:-}" ] && [ "$GATE_LOCK" != "$LOCK" ]; then
+    echo "REFUSING: GATE_LOCK=$GATE_LOCK; the lock is always $LOCK (fixed-name stack); nothing was started" >&2
+    exit 2
+fi
+exec 9>"$LOCK"
 if ! flock -n 9; then
-    echo "REFUSING: another gate run holds $GATE_LOCK (pid $(cat "$GATE_LOCK.pid" 2>/dev/null || echo ?)); nothing was started or removed" >&2
+    echo "REFUSING: another gate run holds $LOCK (pid $(cat "$LOCK.pid" 2>/dev/null || echo ?)); nothing was started or removed" >&2
     exit 3
 fi
-echo $$ > "$GATE_LOCK.pid"
-export GATE_LOCK GATE_LOCK_HELD=1
+echo $$ > "$LOCK.pid"
 GE_NET=bdh-gate-ge GE_SUBNET=11.213.79.0/24 GE_IP=11.213.79.10 CTL=http://127.0.0.1:18080
 CA_VOL=bdh-gate-test-ca APP=smarthq APPC=bdh-app-smarthq
 RUN_ID=gate-$(date +%Y%m%d%H%M%S)-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -116,9 +120,11 @@ cleanup() {
     if [ "${KEEP_STACK:-0}" = 1 ]; then
         ts "KEEP_STACK=1: leaving run $RUN_ID up; remove it with gates/cleanup.sh $RUN_ID"
     else
-        bash "$here/cleanup.sh" "$RUN_ID" "$catalog_pid" 9>&- 2>&1 | sed 's/^/   cleanup: /' || true
+        # fd 9 stays open: cleanup.sh re-locks the lock this run actually holds (same open file) instead of
+        # trusting a flag
+        bash "$here/cleanup.sh" "$RUN_ID" "$catalog_pid" 2>&1 | sed 's/^/   cleanup: /' || true
     fi
-    rm -f "$GATE_LOCK.pid"
+    rm -f "$LOCK.pid"
     exit $rc
 }
 trap cleanup EXIT
@@ -264,11 +270,20 @@ ts "ws connections $before_ws -> $(stat "['stats'].get('ws_connections',0)"), sn
 ts "== phase 5: M0b replay x$SPEED with the broker (hub) stopped ${BROKER_STOP_S}s across the finish"
 ctl /start
 finish_at=$(python3 -c "print(int(415.27/$SPEED))")
-stop_at=$(( finish_at > 20 ? finish_at - 10 : finish_at / 2 ))
+# 30 s ahead of the finish, so the stop is confirmed (docker stop -t 10 can take 10 s) before the finish lands
+stop_at=$(( finish_at > 60 ? finish_at - 30 : finish_at / 2 ))
 sleep "$stop_at"
 ts "stopping the hub (broker) $(( finish_at - stop_at ))s before the finish"
 docker stop -t 10 bdh-e2e-hub >/dev/null
+# The outage window starts only once docker inspect says the hub is down (summarize.py reads outage.json).
+running=$(docker inspect -f '{{.State.Running}}' bdh-e2e-hub 2>/dev/null || echo unknown)
+stop_confirmed=$(python3 -c "import time; print(round(time.time(), 3))")
+ts "hub stopped (confirmed: Running=$running)"
 sleep "$BROKER_STOP_S"
+start_called=$(python3 -c "import time; print(round(time.time(), 3))")
+python3 -c "import json,sys; print(json.dumps(dict(stop_confirmed=float(sys.argv[1]), running_after_stop={'false': False, 'true': True}.get(sys.argv[2], sys.argv[2]), start_called=float(sys.argv[3]), finish_at_offset=int(sys.argv[4]))))" \
+    "$stop_confirmed" "$running" "$start_called" "$finish_at" > "$run/outage.json"
+ts "starting the hub ($(python3 -c "print(round($start_called - $stop_confirmed, 1))") s after the confirmed stop)"
 docker start bdh-e2e-hub >/dev/null
 waitfor 180 "hub back" curl -fs http://localhost:8000/healthz
 end_replay=$(python3 -c "print(int(901.72/$SPEED) + 30)")

@@ -90,7 +90,16 @@ def wait_file(path, secs):
 
 def save(c, password, ready_file=None, go_file=None):
     """The real Settings POST. With ``go_file``: load the page first, write ``ready_file``, and POST only once
-    ``go_file`` exists, so the harness can start the save at a chosen moment (a tap held at its dispatch)."""
+    ``go_file`` exists, so the harness can start the save at a chosen moment (a tap held at its dispatch).
+
+    The commit is observed on the transaction side (review item 4): the view's vault write
+    (``hub_settings.vault.set_secret``, the password) and every ``connection.commit()`` of this thread are timed,
+    and the save's commit is the first one that starts after its vault write. ``commit_t0``/``commit_t1`` bound
+    the moment the save became visible to other transactions; the response time ``t1`` is not used for that."""
+    from django.db import connection
+
+    from hub_settings import vault as _vault
+
     form = page_form(c, SETTINGS_URL)
     form.update(email=[EMAIL], password=[PASSWORDS[password]])
     went = None
@@ -98,10 +107,29 @@ def save(c, password, ready_file=None, go_file=None):
         with open(ready_file, "w") as f:
             f.write(str(time.time()))
         went = wait_file(go_file, 120)
-    t0 = time.time()
-    r = c.post(SETTINGS_URL, form)
+    sets, commits = [], []
+    real_set, real_commit = _vault.set_secret, connection.commit
+
+    def set_wrap(*a, **kw):
+        sets.append(time.time())
+        return real_set(*a, **kw)
+
+    def commit_wrap():
+        t = time.time()
+        real_commit()
+        commits.append((t, time.time()))
+    _vault.set_secret, connection.commit = set_wrap, commit_wrap
+    try:
+        t0 = time.time()
+        r = c.post(SETTINGS_URL, form)
+        t1 = time.time()
+    finally:
+        _vault.set_secret, connection.commit = real_set, real_commit
+    mine = [x for x in commits if sets and x[0] >= sets[-1]]
     return {"status": r.status_code, "saved": "saved=1" in r.get("Location", ""), "t0": round(t0, 3),
-            "t1": round(time.time(), 3), "go": went}
+            "t1": round(t1, 3), "go": went, "vault_set_at": round(sets[-1], 3) if sets else None,
+            "commit_t0": round(mine[0][0], 3) if mine else None, "commit_t1": round(mine[0][1], 3) if mine else None,
+            "commits": len(commits)}
 
 
 def setting(c, key, values):
@@ -163,10 +191,11 @@ def page_form(c, url):
     return f.d
 
 
-def tap(c, slot, action, code=None, variant="lan", hold_file=None):
+def tap(c, slot, action, code=None, variant="lan", hold_file=None, ready_file=None, go_file=None):
     """A tap through the hub's own view. With ``hold_file``: the moment the view reaches its dispatch (the
     install row locked, the signed call to the app about to go) is written there, so the harness knows the
-    tap is held there (the app is paused, so the call waits in flight) before it starts the save."""
+    tap is held there (the app is paused, so the call waits in flight) before it starts the save. With
+    ``go_file``: the shell is up and the challenge read (``ready_file`` written), and the POST waits for it."""
     chal = open(os.path.join(STATE_DIR, f"chal-{slot}")).read().strip()
     body = {"action": action, "challenge": chal}
     if code is not None:
@@ -181,6 +210,10 @@ def tap(c, slot, action, code=None, variant="lan", hold_file=None):
                 f.write(str(round(time.time(), 3)))
             return real(*a, **kw)
         _remote.signed_request = marked
+    if go_file:
+        with open(ready_file, "w") as f:
+            f.write(str(time.time()))
+        wait_file(go_file, 120)
     t0 = time.time()
     r = c.post(TAP_URL, body, **VARIANTS[variant])
     t1 = time.time()
@@ -217,7 +250,7 @@ if PHASE == "card":  # noqa: F821
 
 elif PHASE == "tap":  # noqa: F821
     out(tap(client(), ARG.get("slot", "a"), ARG["action"], ARG.get("code"), ARG.get("variant", "lan"),
-            ARG.get("hold_file")))
+            ARG.get("hold_file"), ARG.get("ready_file"), ARG.get("go_file")))
 
 elif PHASE == "save":  # noqa: F821
     out(save(client(), ARG["password"], ARG.get("ready_file"), ARG.get("go_file")))
@@ -241,7 +274,7 @@ elif PHASE == "off_direct":  # noqa: F821 - Listen Off while the app is paused (
     a = bound()[ARG["name"]]
     b = Binding.objects.get(appliance=a, until__isnull=True)
     connector_ops.listen_off(install.pk, a.pk, b.pk, admin())
-    out({"off": a.key, "gen": b.pk})
+    out({"off": a.key, "gen": b.pk, "local_id": a.local_id})
 
 elif PHASE == "on_direct":  # noqa: F821 - Listen On while the app is paused: the account check from the
     # last list the hub read before the pause (ARG serials), as listen_check would build it
@@ -319,6 +352,38 @@ elif PHASE == "sensor_absent":  # noqa: F821 - G-admit: the undeclared sensor wa
     out({"stored": CurrentValue.objects.filter(appliance__source_app=APP, sensor="not_in_contract").count(),
          "bound_values": {v.sensor: v.value for v in CurrentValue.objects.filter(
              appliance__source_app=APP, appliance__name="Home Washer Dryer")}})
+
+elif PHASE == "secret_rev":  # noqa: F821 - the app's versioned vault records: name, rev, last write (no values)
+    from hub_settings.models import AppSecret
+
+    out({"records": [[s.name, s.rev, round(s.updated.timestamp(), 3)]
+                     for s in AppSecret.objects.filter(app_id=APP, rev__isnull=False).order_by("name")]})
+
+elif PHASE == "lockwatch":  # noqa: F821 - L1: every session waiting on a lock while touching broker_appinstall
+    # (the broker's install-row SELECT ... FOR UPDATE), polled every 50 ms: first and last seen per pid; and
+    # whether an idle-in-transaction session held a row lock on broker_appinstall meanwhile (the tap).
+    from django.db import connection
+
+    end = time.time() + float(ARG.get("secs", 30))
+    waits, holder_seen = {}, []
+    if ARG.get("ready_file"):
+        with open(ARG["ready_file"], "w") as f:
+            f.write(str(time.time()))
+    with connection.cursor() as cur:
+        while time.time() < end:
+            cur.execute("select pid, left(query, 60) from pg_stat_activity where wait_event_type = 'Lock' "
+                        "and query ilike '%%broker_appinstall%%' and pid <> pg_backend_pid()")
+            t = time.time()
+            for pid, q in cur.fetchall():
+                w = waits.setdefault(str(pid), {"first": round(t, 3), "query": q})
+                w["last"] = round(t, 3)
+            cur.execute("select count(*) from pg_locks l join pg_stat_activity a using (pid) where l.relation = "
+                        "'broker_appinstall'::regclass and l.mode = 'RowShareLock' and a.state = 'idle in transaction'")
+            if cur.fetchone()[0] and waits and any(t - w["last"] < 0.06 for w in waits.values()):
+                holder_seen.append(round(t, 3))
+            time.sleep(0.05)
+    out({"waits": waits, "holder_seen_during_wait": len(holder_seen),
+         "holder_first": holder_seen[0] if holder_seen else None})
 
 elif PHASE == "ntfy_setup":  # noqa: F821 - point the stack hub's phone pushes at the fake's sink (test values)
     from hub_settings import phone, store, vault
