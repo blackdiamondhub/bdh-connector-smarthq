@@ -93,14 +93,21 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(lambda: setattr(self.store, "_write", orig))
         return docs
 
-    async def restart_from(self, doc):
+    async def restart_from(self, doc, capture=None):
         """A restart that finds exactly ``doc`` on disk: a new Account on a store holding it. Returns the
-        account and the pushes it caused."""
+        account and the pushes it caused. ``capture``: a list that receives every write of the new store."""
         path = os.path.join(self.tmp, f"restart{len(getattr(self, 'accounts', []))}.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(doc, f)
         saved, n = self.store, len(self.pushes)
         self.store = Store(path)
+        if capture is not None:
+            orig = self.store._write
+
+            def w(data, orig=orig):
+                capture.append(copy.deepcopy(data))
+                orig(data)
+            self.store._write = w
         try:
             b = self.account()
             await b.start()
@@ -744,9 +751,37 @@ class FinishTests(Base):
         self.assertEqual(len(calls), 2, "the write against the new save is tried once, not retried")
         self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
         self.assertEqual(self.tokens, [])
-        self.assertIsNone(self.store.data["pending"])
+        # The failed RPC may have landed, so the marker waits for the vault's answer at the next poll: here it
+        # didn't land, and the marker goes with no push (a tap caused it).
         await a.poll()
-        self.assertNotEqual(a.state(), "finishing")
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
+        self.assertEqual(self.pushes, [])
+
+    async def test_same_values_saved_and_the_second_write_lands_with_its_reply_lost(self):
+        # Found in the r11 review of the whole recovery logic: the one write against the new save landed but
+        # its reply was lost. The marker is kept, so the next poll finds the token instead of dropping it.
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.save()
+        real, calls = self.vault.write, []
+
+        def write(*args):
+            calls.append(args)
+            res = real(*args)
+            if len(calls) == 2:
+                raise OSError("reply lost")
+            return res
+        self.vault.write = write
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await self.finished(a)
+        self.assertEqual(len(calls), 2)
+        pw = self.pw_posts()
+        await a.poll()   # (or the poll the finish spawned): the kept marker finds the landed token
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("ok", ""))
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual((self.pushes, self.pw_posts()), ([], pw))
 
     async def test_finishing_without_a_finish_task_is_settled_by_the_next_poll(self):
         # The bound: finishing belongs to a live finish task; with none, the next 60 s poll leaves it.
@@ -812,12 +847,208 @@ class FinishTests(Base):
             await a.poll()
         self.assertEqual(self.tokens, [])
 
-    async def test_the_credential_read_runs_under_the_lock(self):
+    async def test_the_credential_read_runs_outside_the_lock(self):
+        # Review r11 item 1: the read waits for the hub's install-row lock, which a tap holds while its hook
+        # waits for this lock; reading under it would stall both. A read that raced a change is thrown away
+        # (test_a_stale_poll_read_never_rolls_back_a_finish).
         a = await self.mfa_ready()
         held = []
         self.vault.between_reads = lambda v: held.append(a.lock.locked())
         await a.poll()
-        self.assertTrue(held and all(held), "the poll read the credentials outside the lock")
+        self.assertTrue(held)
+        self.assertFalse(any(held), "the poll read the credentials under the account lock")
+
+    async def test_a_tap_holding_the_row_lock_is_not_stalled_by_a_poll_read(self):
+        # Review r11 item 1, first interleaving: the hub's tap holds the install row while a poll's credential
+        # read waits for it. The tap answers at once; the read goes on when the row is free.
+        a = await self.mfa_ready()
+        ch = self.challenge(a).challenge
+        self.vault.row = threading.Lock()
+        self.vault.row.acquire()                 # the hub's tap transaction
+        poll = asyncio.ensure_future(a.poll())
+        self.assertTrue(await asyncio.to_thread(self.vault.waiting.wait, 5), "the poll never reached the row")
+        t0 = time.monotonic()
+        try:
+            res = await a.accept(ch, "c1", time.monotonic() + 8, "mfa_send", None)
+        finally:
+            self.vault.row.release()
+        took = time.monotonic() - t0
+        await asyncio.wait_for(poll, 10)
+        self.assertEqual(res.outcome, "sent")
+        self.assertLess(took, 2, f"the tap waited {took:.1f} s behind the poll's read")
+        self.assertTrue(all(w < 5 for _, w in self.vault.row_waits), "a vault RPC hit the row lock timeout")
+
+    async def test_a_tap_never_waits_behind_a_vault_write_held_up_by_its_own_row_lock(self):
+        # Review r11 item 1, the other interleaving: tab A's verify starts the finish (account lock held, token
+        # write waiting for the install row); tab B's tap holds that row while its hook waits for the account
+        # lock. The tap gives up within TAP_VAULT_WAIT_S ("error": nothing sent), freeing the row, and the
+        # finish's one write lands.
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        tab_a, tab_b = self.challenge(a).challenge, self.challenge(a).challenge
+        self.vault.row = threading.Lock()
+        res = await a.accept(tab_a, "c1", time.monotonic() + 20, "mfa_verify", fg.GOOD)
+        self.assertEqual(res.outcome, "finishing")
+        self.vault.row.acquire()                 # tab B's tap transaction
+        self.assertTrue(await asyncio.to_thread(self.vault.waiting.wait, 10), "the finish never reached the row")
+        n = self.ge_requests()
+        t0 = time.monotonic()
+        try:
+            res = await a.accept(tab_b, "c1", time.monotonic() + 9, "mfa_send", None)
+        finally:
+            self.vault.row.release()
+        took = time.monotonic() - t0
+        self.assertEqual(res.outcome, "error")
+        self.assertLess(took, si.TAP_VAULT_WAIT_S + 1.5, f"the tap held the row for {took:.1f} s")
+        await self.finished(a)
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("ok", ""))
+        self.assertEqual(len(self.vault.writes), 1, "the finish's write went through first time")
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+        self.assertEqual(self.ge_requests(), n, "tab B sent nothing")
+
+    async def test_a_cold_restart_with_the_broker_down_leaves_finishing_and_keeps_the_marker(self):
+        # Review r11 item 2: finishing and the marker on disk, the broker down at boot. start() settles the
+        # taskless finishing on its failure path, keeps the marker, and issues nothing the user can act on until
+        # a read has checked the credentials; then recovery resumes the landed token.
+        a = await self.orphan_with_landed_write()
+        doc = copy.deepcopy(self.store.data)
+        await a.close()
+        self.vault.fail_reads = 3
+        n = self.ge_requests()
+        b, pushed = await self.restart_from(doc)
+        for i in range(3):
+            self.assertEqual((b.state(), b.acct.get("last_error")), ("needs_mfa", "finish_failed"))
+            self.assertIsNotNone(b.store.data["pending"], "the marker is kept for a checked read")
+            st = b.account_state("c1")
+            self.assertEqual((st.state, st.challenge), ("starting", ""), "no challenge before the check")
+            res = await b.accept("x" * 32, "c1", time.monotonic() + 5, "mfa_send", None)
+            self.assertEqual(res.outcome, "stale")
+            if i < 2:
+                await b.poll()
+        await b.poll()
+        self.assertEqual((b.state(), b.acct.get("last_error")), ("ok", ""))
+        self.assertIsNone(b.store.data["pending"])
+        self.assertEqual(self.tokens, ["RT-SECRET-1"])
+        self.assertEqual(pushed, [])
+        self.assertEqual(self.pushes, [])
+        self.assertEqual(self.ge_requests(), n, "no GE request, no password sign-in")
+
+    async def test_a_restart_at_any_write_of_a_finish_or_a_recovery_resumes_ok(self):
+        # Review r11 item 3a: ok, its record rev and the marker's removal are one commit, so no write leaves the
+        # marker gone without ok (a restart there used to end at needs_mfa with the token in the vault).
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        docs = self.capture_writes()
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await self.finished(a)
+        self.assertEqual(a.state(), "ok")
+        await self.restart_at_each(docs)
+        b = await self.orphan_with_landed_write_in_new_store()
+        docs = self.capture_writes()
+        await b.poll()
+        self.assertEqual(b.state(), "ok")
+        await self.restart_at_each(docs, from_marker=False)   # the marker was on disk before the first one
+        self.assertEqual(self.pushes, [])
+
+    async def restart_at_each(self, seq, from_marker=True):
+        first = next(i for i, d in enumerate(seq) if d.get("pending")) if from_marker else 0
+        self.assertTrue(seq[first:])
+        for doc in seq[first:]:
+            self.assertTrue(doc.get("pending") or doc["account"].get("state") == "ok",
+                            "the marker gone without ok on disk")
+            r, pushed = await self.restart_from(doc)
+            self.assertEqual(r.state(), "ok", "a restart at this write resumes ok")
+            self.assertEqual(pushed, [])
+            await r.close()
+
+    async def orphan_with_landed_write_in_new_store(self):
+        self.store = Store(os.path.join(self.tmp, "second.json"))
+        self.vault.data.clear()
+        self.vault.revs.clear()
+        self.vault.writes.clear()
+        return await self.orphan_with_landed_write()
+
+    async def test_a_same_value_save_then_a_restart_during_deferred_recovery_keeps_the_token(self):
+        # Review r11 item 3b: the marker names the record (the email and password), not the save, so a same-value
+        # save while recovery is deferred doesn't turn the landed token into a sign-out.
+        a = await self.orphan_with_landed_write()
+        self.vault.fail_records = 2
+        await a.poll()
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
+        self.vault.save()                       # same values, new cred_rev
+        await a.poll()
+        self.assertEqual(a.acct.get("cred_rev"), self.vault.cred_rev)
+        self.assertIsNotNone(self.store.data["pending"])
+        doc = copy.deepcopy(self.store.data)
+        await a.close()
+        pw = self.pw_posts()
+        b, pushed = await self.restart_from(doc)
+        self.assertEqual((b.state(), b.acct.get("last_error")), ("ok", ""))
+        self.assertEqual(b.token, "RT-SECRET-1")
+        self.assertEqual(pushed, [])
+        self.assertEqual(self.pw_posts(), pw)
+
+    async def test_a_late_tap_after_recovery_sends_nothing(self):
+        # Review r11 item 4: while recovery is owed no challenge is issued; one drawn anyway before (an older
+        # build, a tab open from before) is retired with any MFA attempt when recovery restores ok.
+        a = await self.orphan_with_landed_write()
+        self.vault.fail_records = 1
+        await a.poll()
+        self.assertEqual(a.state(), "needs_mfa")
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.challenge), ("starting", ""), "a challenge while recovery is owed")
+        owed = a._recovery_owed
+        a._recovery_owed = lambda: False         # a challenge drawn before the marker was known
+        try:
+            ch = self.challenge(a).challenge
+        finally:
+            a._recovery_owed = owed
+        await a.poll()
+        self.assertEqual(a.state(), "ok")
+        self.assertIsNone(a.attempt)
+        n = self.ge_requests()
+        res = await a.accept(ch, "c1", time.monotonic() + 5, "mfa_send", None)
+        self.assertEqual(res.outcome, "stale")
+        self.assertEqual(self.ge_requests(), n, "the late tap reached GE")
+        self.assertEqual(a.state(), "ok")
+
+    async def test_a_restart_at_any_write_of_a_failed_recovery_signs_out_exactly_once(self):
+        # The failure outcome, its signed_out push intent and the marker's removal are one commit: a restart at
+        # any write sends the one push, never zero and never two.
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 99
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await asyncio.sleep(0.2)
+        a.finish_task.cancel()
+        await asyncio.sleep(0)
+        self.vault.fail_writes = 0
+        doc0 = copy.deepcopy(self.store.data)
+        await a.close()
+        docs = []
+        b, pushed = await self.restart_from(doc0, capture=docs)
+        self.assertEqual(pushed, ["signed_out"])
+        self.assertEqual((b.state(), b.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
+        await b.close()
+        for doc in docs:
+            already = sum(1 for k in doc.get("sent", []) if k.startswith("signin:signed_out:"))
+            r, again = await self.restart_from(doc)
+            self.assertEqual(already + again.count("signed_out"), 1, "a restart here pushes once in total")
+            await r.close()
+
+    async def test_a_tap_lock_breaks_only_for_a_vault_rpc(self):
+        # The breaker is for the row-lock cycle only: a holder busy on GE (not the vault) keeps the tap waiting
+        # to its deadline, as before.
+        a = await self.mfa_ready()
+        ch = self.challenge(a).challenge
+        await a.lock.acquire()
+        t0 = time.monotonic()
+        try:
+            res = await a.accept(ch, "c1", time.monotonic() + si.TAP_VAULT_WAIT_S + 2, "mfa_send", None)
+        finally:
+            a.lock.release()
+        self.assertEqual(res.outcome, "stale")
+        self.assertGreater(time.monotonic() - t0, si.TAP_VAULT_WAIT_S)
 
     async def test_a_stale_poll_read_never_rolls_back_a_finish(self):
         # Review r10 item 1, the other interleaving: a poll reads save R1, a same-value save R2 lands, and the
