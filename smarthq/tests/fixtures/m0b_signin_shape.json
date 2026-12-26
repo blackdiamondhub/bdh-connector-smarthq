@@ -1,0 +1,14 @@
+{
+ "note": "M0b live run 2026-12-21 (Mercer Island), the sign-in's request/reply shapes: methods, paths, statuses, query and Location key names only. No values. Source: the probe record m0b-send-mi.json (pages).",
+ "pages": [
+  {"method": "GET", "path": "/oauth2/auth", "query_keys": ["access_type", "client_id", "redirect_uri", "response_type"], "status": 200},
+  {"method": "POST", "path": "/oauth2/g_authenticate", "query_keys": [], "status": 302,
+   "location": {"host": null, "path": "/account/active/security/verify/options", "query_keys": []}},
+  {"method": "GET", "path": "/account/active/security/verify/options", "query_keys": [], "status": 200},
+  {"method": "POST", "path": "/account/active/security/verify/sendtotp", "query_keys": [], "status": 200},
+  {"method": "POST", "path": "/account/active/security/verify/sendtotp/process", "query_keys": ["emailType"], "status": 200},
+  {"method": "POST", "path": "/account/active/security/verify/totpcode/process", "query_keys": [], "status": 302,
+   "location": {"host": "oauth", "path": "/redirect", "query_keys": ["code", "expires_in"]}},
+  {"method": "POST", "path": "/oauth2/token", "query_keys": [], "status": 200}
+ ]
+}

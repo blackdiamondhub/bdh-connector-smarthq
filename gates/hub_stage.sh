@@ -389,6 +389,9 @@ sleep 40
 # -- E. Accept lifetime -----------------------------------------------------------------------------------
 ts "== hub E: Accept (§1.7.4), MFA off, GE's terms page on"
 ctl "/signin?mfa=0&terms=1" >/dev/null
+# Terms hand back through a followed /oauth2/auth hop, where only a callback carrying our state is taken (b3
+# ruling 1): E runs with the state echoed. F goes back to the recorded state-less shape for its Verify.
+ctl "/callback?mode=echo" >/dev/null
 tE=$(now)
 p=$(password_posts)
 wipe_store E0
@@ -446,6 +449,7 @@ step E.ntfy "$(ntfy_since "$tE")"
 # -- F. MFA lifetime --------------------------------------------------------------------------------------
 ts "== hub F: MFA (§1.8.6), MFA on"
 ctl "/signin?mfa=1&terms=0" >/dev/null
+ctl "/callback?mode=recorded" >/dev/null
 tF=$(now)
 p=$(password_posts)
 # GE revokes the token: queued while the app is stopped, so the restart's first refresh grant (it holds no

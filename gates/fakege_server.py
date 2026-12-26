@@ -6,8 +6,9 @@ Built on the connector's own test fake (smarthq.tests.fakege.FakeGE, no MFA), wi
   and publishing the M0b capture's deltas on a clock started by POST /start (scaled by --speed);
 - the capture's drop: every open websocket is closed at its scaled time (the connector reconnects and asks again).
 
-Control (127.0.0.1-published only): POST /start, /drop, /expires?s=N, /ws_redirect?n=N, /callback?mode=ok|foreign,
-/refresh?r=200|400 (queue replies to refresh grants); GET /stats. No real account, no token, no secret: the
+Control (127.0.0.1-published only): POST /start, /drop, /expires?s=N, /ws_redirect?n=N,
+/callback?mode=recorded|echo|foreign|... (fakege.FakeGE.CALLBACK_MODES; default recorded: GE's real code + expires_in,
+no state), /refresh?r=200|400 (queue replies to refresh grants); GET /stats. No real account, no token, no secret: the
 fake's own fixed test values only, and none of them is ever printed (stats are counts and host names).
 
 Hub-mode stage (gates/hub_stage.sh) controls:
@@ -28,6 +29,7 @@ import collections
 import json
 import ssl
 import time
+from urllib.parse import parse_qsl, urlsplit
 
 from aiohttp import WSMsgType, web
 
@@ -66,6 +68,15 @@ class GateGE(fakege.FakeGE):
 
     def note(self, what):
         self.events.append({"at": round(time.time(), 3), "what": what})
+
+    def redirect(self):
+        """Every OAuth callback the fake sends, noted by mode and query key names (never a value), so a gate
+        can show which shape a sign-in really got (b3: the recorded state-less 302 on Verify)."""
+        loc = super().redirect()
+        keys = ",".join(k for k, _ in parse_qsl(urlsplit(loc).query, keep_blank_values=True))
+        self.stats["callback_" + self.callback] += 1
+        self.note(f"callback {self.callback} keys={keys}")
+        return loc
 
     # Paths whose every request is an event (the sign-in steps a tap or an automatic sign-in sends).
     NOTED = {"/oauth2/terms/accept", "/oauth2/code", "/account/active/security/verify/options",
@@ -255,7 +266,10 @@ def control_app(ge):
         return web.json_response({"ws_redirect": ge.ws_redirect})
 
     async def callback(request):
-        ge.callback = request.query["mode"]
+        mode = request.query["mode"]
+        if mode not in ge.CALLBACK_MODES:
+            return web.json_response({"error": "unknown mode"}, status=400)
+        ge.callback = mode
         ge.note(f"callback={ge.callback}")
         return web.json_response({"callback": ge.callback})
 

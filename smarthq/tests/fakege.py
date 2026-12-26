@@ -26,7 +26,12 @@ PASSWORD = "hunter2-Pw"
 SIG = "S" * 40
 GOOD = "123456"
 REDIRECT = "brillion.4e617a766474657344444e562b5935566e51324a://oauth/redirect?code=AUTHCODE77"
-SECRETS = (EMAIL, PASSWORD, "CSRF1", "CSRF2", "CSRF3", "CSRF4", SIG, GOOD, "999999", "AUTHCODE77",
+# GE's real reply to the code POST (M0b, 2026-12-21, fixtures/m0b_signin_shape.json): a 302 to the app's
+# callback whose query carries exactly these keys, in this order. No state (the recording's authorize request
+# sent none; whether GE echoes one is unknown, so echoing is the explicit "echo" mode, never the default).
+RECORDED_CALLBACK_KEYS = ("code", "expires_in")
+EXPIRES_IN = "600"
+SECRETS = (EMAIL, PASSWORD, "CSRF1", "CSRF2", "CSRF3", "CSRF4", SIG, GOOD, "999999", "AUTHCODE77", "AUTHCODE78",
            "RT-SECRET-1", "AT-SECRET-1", "JSESS-1", "RT-SECRET-2", "AT-SECRET-2")
 
 LOGIN_FORM = ('<form id="frmsignin" action="/oauth2/g_authenticate"><input name="_csrf" value="x">'
@@ -114,7 +119,7 @@ class FakeGE:
         self.c = "ok"          # ok | locked | slow
         self.terms = False     # the no-MFA sign-in lands on GE's terms page instead of the callback
         self.after_terms = "callback"   # callback | consent | foreign: where /oauth2/auth?after=terms goes
-        self.callback = "ok"   # ok | foreign | no_state | wrong_state | error (the OAuth callback GE sends)
+        self.callback = "recorded"   # the OAuth callback GE sends: see CALLBACK_MODES
         self.state = None      # the state from the last /oauth2/auth
         self.refresh = []      # queued replies to refresh-token grants: 200 | 429 | 500 | 503 | 400 | "400other" | 401 | "slow" | "no_token"
         self.wss = []          # queued replies to /v1/websocket: 200 | any status
@@ -125,17 +130,43 @@ class FakeGE:
         app.router.add_route("*", "/{tail:.*}", self.handle)
         self.app = app
 
+    CALLBACK_MODES = ("recorded", "echo", "foreign", "wrong_state", "empty_state", "error", "duplicate_code",
+                      "duplicate_state", "unknown_key", "empty_code", "fragment", "port", "userinfo", "malformed")
+
     def redirect(self):
-        """GE's callback to the app, shaped per ``self.callback``."""
-        if self.callback == "foreign":
-            return "https://evil.example/cb?code=AUTHCODE77&state=" + (self.state or "")
-        if self.callback == "no_state":
-            return REDIRECT
-        if self.callback == "wrong_state":
-            return REDIRECT + "&state=not-the-one"
-        if self.callback == "error":
-            return REDIRECT.split("?")[0] + "?error=access_denied&state=" + (self.state or "")
-        return REDIRECT + "&state=" + (self.state or "")
+        """GE's callback to the app, shaped per ``self.callback``. ``recorded``: exactly the recorded key set
+        (code, expires_in); ``echo``: the same plus the state the authorize request sent."""
+        mode, st = self.callback, self.state or ""
+        base = REDIRECT + "&expires_in=" + EXPIRES_IN
+        if mode == "recorded":
+            return base
+        if mode == "echo":
+            return base + "&state=" + st
+        if mode == "foreign":
+            return "https://evil.example/cb?code=AUTHCODE77&expires_in=600&state=" + st
+        if mode == "wrong_state":
+            return base + "&state=not-the-one"
+        if mode == "empty_state":
+            return base + "&state="
+        if mode == "error":
+            return REDIRECT.split("?")[0] + "?error=access_denied&state=" + st
+        if mode == "duplicate_code":
+            return base + "&code=AUTHCODE78"
+        if mode == "duplicate_state":
+            return base + "&state=" + st + "&state=" + st
+        if mode == "unknown_key":
+            return base + "&scope=all"
+        if mode == "empty_code":
+            return REDIRECT.split("?")[0] + "?code=&expires_in=" + EXPIRES_IN
+        if mode == "fragment":
+            return base + "#frag"
+        if mode == "port":
+            return base.replace("://oauth/", "://oauth:443/")
+        if mode == "userinfo":
+            return base.replace("://oauth/", "://u@oauth/")
+        if mode == "malformed":
+            return base + "&&code"
+        raise ValueError("unknown callback mode " + mode)
 
     def posts(self, path=None):
         return [p for m, p in self.seen if m == "POST" and (path is None or p == path)]

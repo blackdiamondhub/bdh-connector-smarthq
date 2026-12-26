@@ -50,36 +50,89 @@ REDIRECT_SCHEME = "brillion.4e617a766474657344444e562b5935566e51324a"
 REDIRECT_HOST, REDIRECT_PATH = "oauth", "/redirect"
 
 
-def callback(location, want_state):
-    """Classify a redirect Location (plan §1.7.2): ("ok", code) for our own callback carrying the state we
-    sent; ("none", None) for an ordinary hop that carries no authorization result; ("bad", None) for
-    anything else that carries a code or an error, or doesn't parse. Never let the library take a code
-    from a foreign callback or a reply to a request we didn't make."""
-    try:
-        target = URL("https://" + ACCOUNTS[1] + "/").join(URL(location or ""))
-        pairs = parse_qsl(target.query_string, keep_blank_values=True)
-    except (ValueError, TypeError):
-        return "bad", None
-    keys = [k for k, _ in pairs]
-    if target.scheme == REDIRECT_SCHEME:
-        if (target.host != REDIRECT_HOST or target.path != REDIRECT_PATH or target.fragment
-                or sorted(keys) != ["code", "state"]):
-            return "bad", None
+CALLBACK_PREFIX = REDIRECT_SCHEME + "://" + REDIRECT_HOST + REDIRECT_PATH + "?"
+CALLBACK_KEYS = frozenset({"code", "state", "expires_in"})   # GE's real reply to C: code + expires_in (M0b)
+LOG_KEYS = CALLBACK_KEYS | {"error"}                         # key names a log line may carry; others: "unknown"
+
+
+class Verdict(tuple):
+    """(verdict, code) plus a fixed ``reason`` and the Location's query key names (``keys``, already reduced
+    to LOG_KEYS or "unknown"): never a value, never the Location itself."""
+
+    def __new__(cls, verdict, code, reason, keys=()):
+        self = super().__new__(cls, (verdict, code))
+        self.verdict, self.code, self.reason, self.keys = verdict, code, reason, tuple(keys)
+        return self
+
+
+def log_keys(names):
+    return tuple(n if n in LOG_KEYS else "unknown" for n in names)
+
+
+def classify(location, want_state, stateless_ok=False):
+    """Classify a redirect Location (plan §1.7.2, b3 rulings). ``ok`` for our own callback, at exactly
+    ``brillion.<id>://oauth/redirect`` (no userinfo, port or fragment), whose raw query parses strictly with
+    no duplicate decoded key, has only {code, state, expires_in}, exactly one non-empty code, and either the
+    state we sent or, only when the caller passes ``stateless_ok`` for this one response, no state at all.
+    A wrong, empty or duplicate state is ``bad`` whatever ``stateless_ok`` says. ``expires_in`` plays no
+    part in the verdict. ``none`` for an ordinary hop carrying no authorization result; ``bad`` for
+    anything else that carries a code or an error, or doesn't parse."""
+    loc = location or ""
+    if not isinstance(loc, str):
+        return Verdict("bad", None, "unparsable")
+    if loc.startswith(CALLBACK_PREFIX):
+        raw = loc[len(CALLBACK_PREFIX):]
+        if "#" in raw:
+            return Verdict("bad", None, "fragment")
+        try:
+            pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True)
+        except (ValueError, UnicodeDecodeError):
+            return Verdict("bad", None, "malformed_query")
+        names = [k for k, _ in pairs]
+        keys = log_keys(names)
+        if len(names) != len(set(names)):
+            return Verdict("bad", None, "duplicate_key", keys)
+        if "error" in names:
+            return Verdict("bad", None, "error_key", keys)
+        if not set(names) <= CALLBACK_KEYS:
+            return Verdict("bad", None, "unknown_key", keys)
         q = dict(pairs)
-        if not q["code"] or not q["state"] or not want_state:
-            return "bad", None
-        if not hmac.compare_digest(q["state"].encode(), want_state.encode()):
-            return "bad", None
-        return "ok", q["code"]
-    if "code" in keys or "error" in keys:
-        return "bad", None
-    return "none", None
+        if not q.get("code"):
+            return Verdict("bad", None, "no_code", keys)
+        if "state" in q:
+            if not q["state"] or not want_state:
+                return Verdict("bad", None, "empty_state", keys)
+            if not hmac.compare_digest(q["state"].encode(), want_state.encode()):
+                return Verdict("bad", None, "wrong_state", keys)
+            return Verdict("ok", q["code"], "ok", keys)
+        if not stateless_ok:
+            return Verdict("bad", None, "no_state", keys)
+        return Verdict("ok", q["code"], "ok_stateless", keys)
+    try:
+        target = URL("https://" + ACCOUNTS[1] + "/").join(URL(loc))
+        pairs = parse_qsl(target.query_string, keep_blank_values=True)
+        scheme = (target.scheme or "").lower()
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return Verdict("bad", None, "unparsable")
+    names = [k for k, _ in pairs]
+    if scheme == REDIRECT_SCHEME:
+        return Verdict("bad", None, "address", log_keys(names))   # our scheme, not our exact address
+    if "code" in names or "error" in names:
+        return Verdict("bad", None, "foreign", log_keys(names))
+    return Verdict("none", None, "hop")
+
+
+def callback(location, want_state, stateless_ok=False):
+    """(verdict, code): see ``classify``."""
+    v = classify(location, want_state, stateless_ok)
+    return v.verdict, v.code
 
 
 class Refused(Exception):
-    def __init__(self, reason, method, host, path):
+    def __init__(self, reason, method, host, path, detail="", keys=()):
         super().__init__(f"refused {method} {host}{path}: {reason}")
         self.reason, self.method, self.host, self.path = reason, method, host, path
+        self.detail, self.keys = detail, tuple(keys)   # for "callback": classify()'s fixed reason, key names
 
 
 def authority(url):
@@ -168,6 +221,37 @@ class Permits:
         self.method = "email"
         self.last_status = None
         self.retry_after = None
+        self.g_auth_posts = 0       # password POSTs on this session (one per attempt)
+        self.direct = None          # the one callback the guard passed on a direct reply: {seq, tag, location}
+
+    # The requests whose own direct (unfollowed) reply may carry a state-less callback (b3 ruling 1).
+    STATELESS_TAGS = ("C", "accept")
+
+    def stateless_eligible(self, req, tag):
+        """True only for the direct reply to this attempt's Verify or Accept POST that consumed its permit,
+        or to this attempt's own (first) password POST: never a followed hop, never a locked attempt."""
+        if self.locked or req.method != "POST" or authority(req.url) != ACCOUNTS:
+            return False
+        if tag in self.STATELESS_TAGS:
+            return True
+        return (tag is None and req.url.path == "/oauth2/g_authenticate" and not req.url.query_string
+                and self.g_auth_posts == 1)
+
+    def claim_direct(self, tag, location):
+        """The connector's own C/accept handling: True (once) when the guard passed exactly this Location on
+        the direct reply to exactly this request, with nothing sent since."""
+        d, self.direct = self.direct, None
+        return (d is not None and not self.locked and d["tag"] == tag and d["seq"] == self._seq
+                and isinstance(location, str) and hmac.compare_digest(d["location"].encode(), location.encode()))
+
+    def bound_code(self, code):
+        """The library's redirect walk took ``code``: True only when it is the code of the callback the guard
+        passed on the latest reply of this session (with nothing sent since), under that reply's own rule."""
+        d = self.direct
+        if d is None or self.locked or d["seq"] != self._seq or not isinstance(code, str) or not code:
+            return False
+        v = classify(d["location"], self.oauth_state, stateless_ok=d["stateless"])
+        return v.verdict == "ok" and hmac.compare_digest(v.code.encode(), code.encode())
 
     def attach(self):
         if self._attached:
@@ -330,17 +414,28 @@ def make_middleware(log, permits=None, rules=ALLOWED):
             log.append(("sent", req.method, req.url.host, req.url.path))
         else:
             log.append(("sent", req.method, req.url.host, req.url.path, "permit:" + tag))
+        if (permits is not None and req.method == "POST" and authority(req.url) == ACCOUNTS
+                and req.url.path == "/oauth2/g_authenticate"):
+            permits.g_auth_posts += 1
+        if permits is not None:
+            permits.direct = None
         resp = await handler(req)
         if (permits is not None and resp.status in (301, 302, 303, 307, 308)
                 and authority(req.url) == ACCOUNTS):
-            verdict, _ = callback(resp.headers.get("Location", ""), permits.oauth_state)
-            if verdict == "bad":
+            loc = resp.headers.get("Location", "")
+            v = classify(loc, permits.oauth_state, stateless_ok=permits.stateless_eligible(req, tag))
+            if v.verdict == "bad":
                 # A code (or error) we can't tie to our own callback and state: nobody may take it, neither
                 # the library's redirect walk nor the connector's C/accept handling.
                 resp.release()
                 permits.lock("callback")
-                log.append(("refused", req.method, req.url.host, req.url.path, "callback"))
-                raise Refused("callback", req.method, req.url.host, req.url.path)
+                log.append(("refused", req.method, req.url.host, req.url.path, "callback", v.reason) + v.keys)
+                raise Refused("callback", req.method, req.url.host, req.url.path, detail=v.reason, keys=v.keys)
+            if v.verdict == "ok":
+                permits.direct = {"seq": permits._seq, "tag": tag or ("g_authenticate" if req.method == "POST"
+                                                                      else "hop"),
+                                  "location": loc, "stateless": v.reason == "ok_stateless"}
+                log.append(("callback", req.method, req.url.host, req.url.path, v.reason) + v.keys)
         if permits is not None:
             await permits.observe(req, resp, tag)
         return resp

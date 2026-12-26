@@ -127,6 +127,10 @@ MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
   and the app container's `HostConfig.Memory` must be 96 MiB. G-mem's ceiling is 75 % of 96 (72 MiB); there
   is no fallback cap.
 - An unknown mode is a FAIL line and exit 2.
+- OAuth callback shape: the fake answers with GE's recorded callback (`code` + `expires_in`, no `state`, as
+  seen live at M6) unless told otherwise (`/callback?mode=…`). Hub stage E echoes `state` (GE's terms hand
+  back through a followed hop, where only a stated callback is taken); F goes back to the recorded shape, and
+  `mfa-goodcode` fails unless F8's Verify got exactly one `callback recorded keys=code,expires_in`.
 - Dry mode also needs app mode (rc 0) and the hub stage: each of the 31 expected row ids exactly once and
   PASS; a missing, repeated or unknown id fails (the two INFO rows must stay INFO).
 - `selftest.py --dry <run> --recorded <run>` mutates copies of real runs (one broken piece of evidence each)

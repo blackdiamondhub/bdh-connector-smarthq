@@ -73,12 +73,164 @@ class PermitTests(unittest.TestCase):
         self.assertEqual(guard.VERIFY_PATH, "/account/active/security/verify/totpcode/process")
 
 
+class _Body:
+    def __init__(self, raw):
+        self._value = raw
+        self.size = len(raw)
+
+
+class _Req:
+    def __init__(self, method, url, body=None):
+        self.method, self.url = method, URL(url)
+        self.body = _Body(body.encode()) if body is not None else None
+
+
+class _Resp:
+    def __init__(self, status, location=None):
+        self.status = status
+        self.headers = {"Location": location} if location is not None else {}
+        self.url = URL(ACC + "/x")
+        self.released = False
+
+    def release(self):
+        self.released = True
+
+    async def text(self):
+        return ""
+
+
+class DirectReplyTests(unittest.IsolatedAsyncioTestCase):
+    """b3 ruling 1: a state-less callback only on the direct, unfollowed reply to this attempt's own Verify or
+    Accept POST that consumed its permit, or to its own password POST; bound to that one response."""
+
+    CB = guard.REDIRECT_SCHEME + "://oauth/redirect?code=c1&expires_in=600"
+
+    def setUp(self):
+        self.log, self.p = [], guard.Permits()
+        self.mw = guard.make_middleware(self.log, self.p)
+
+    async def send(self, req, resp):
+        async def handler(_req):
+            return resp
+        return await self.mw(req, handler)
+
+    def arm(self, kind, path):
+        body = {"mfaType": "email", "totpCode": "123456", "_csrf": "K"} if kind == "C" else {"_csrf": "K"}
+        self.p.used = ["A", "B"]
+        self.p._mint(kind, path, (), body, time.monotonic() + 30)
+        return "&".join(f"{k}={v}" for k, v in body.items())
+
+    async def test_verify_direct_reply_is_bound_to_that_request(self):
+        raw = self.arm("C", guard.VERIFY_PATH)
+        await self.send(_Req("POST", ACC + guard.VERIFY_PATH, raw), _Resp(302, self.CB))
+        self.assertIsNone(self.p.locked)
+        self.assertFalse(self.p.claim_direct("accept", self.CB), "the wrong request")
+
+    async def test_verify_direct_reply_claim(self):
+        raw = self.arm("C", guard.VERIFY_PATH)
+        await self.send(_Req("POST", ACC + guard.VERIFY_PATH, raw), _Resp(302, self.CB))
+        self.assertFalse(self.p.claim_direct("C", self.CB + "&x=1"), "another Location")
+        raw = self.arm("C", guard.VERIFY_PATH)
+        await self.send(_Req("POST", ACC + guard.VERIFY_PATH, raw), _Resp(302, self.CB))
+        self.assertTrue(self.p.claim_direct("C", self.CB))
+        self.assertFalse(self.p.claim_direct("C", self.CB), "single use")
+
+    async def test_accept_direct_reply_is_taken(self):
+        raw = self.arm("accept", guard.CONSENT_PATH)
+        await self.send(_Req("POST", ACC + guard.CONSENT_PATH, raw), _Resp(302, self.CB))
+        self.assertTrue(self.p.claim_direct("accept", self.CB))
+
+    async def test_a_later_request_unbinds_it(self):
+        raw = self.arm("C", guard.VERIFY_PATH)
+        await self.send(_Req("POST", ACC + guard.VERIFY_PATH, raw), _Resp(302, self.CB))
+        await self.send(_Req("GET", ACC + "/oauth2/auth"), _Resp(200))
+        self.assertFalse(self.p.claim_direct("C", self.CB))
+
+    async def test_wrong_state_on_an_eligible_post_is_refused(self):
+        raw = self.arm("C", guard.VERIFY_PATH)
+        with self.assertRaises(guard.Refused) as cm:
+            await self.send(_Req("POST", ACC + guard.VERIFY_PATH, raw), _Resp(302, self.CB + "&state=nope"))
+        self.assertEqual((cm.exception.reason, cm.exception.detail), ("callback", "wrong_state"))
+        self.assertEqual(self.p.locked, "callback")
+        self.assertIsNone(self.p.direct)
+
+    async def test_a_permit_mismatch_is_not_eligible(self):
+        self.arm("C", guard.VERIFY_PATH)
+        with self.assertRaises(guard.Refused) as cm:   # the body differs: the permit isn't consumed
+            await self.send(_Req("POST", ACC + guard.VERIFY_PATH, "mfaType=email&totpCode=9&_csrf=K"),
+                            _Resp(302, self.CB))
+        self.assertEqual(cm.exception.reason, "permit_mismatch")
+        self.assertIsNone(self.p.direct)
+
+    async def test_other_requests_are_not_eligible(self):
+        for req in (_Req("GET", ACC + "/oauth2/auth"),                          # a followed hop
+                    _Req("GET", ACC + "/oauth2/g_authenticate"),
+                    _Req("POST", ACC + "/oauth2/token", "grant_type=x")):
+            with self.subTest(path=str(req.url), method=req.method):
+                self.setUp()
+                with self.assertRaises(guard.Refused) as cm:
+                    await self.send(req, _Resp(302, self.CB))
+                self.assertEqual(cm.exception.detail, "no_state")
+
+    async def test_send_replies_are_not_eligible(self):
+        raw = self.arm("A", guard.SEND_A_PATH)
+        with self.assertRaises(guard.Refused) as cm:
+            await self.send(_Req("POST", ACC + guard.SEND_A_PATH, raw), _Resp(302, self.CB))
+        self.assertEqual(cm.exception.detail, "no_state")
+
+    async def test_password_post_first_only(self):
+        await self.send(_Req("POST", ACC + "/oauth2/g_authenticate", "username=u"), _Resp(302, self.CB))
+        self.assertTrue(self.p.bound_code("c1"))
+        self.assertFalse(self.p.bound_code("c2"), "only the code of that response")
+        with self.assertRaises(guard.Refused) as cm:
+            await self.send(_Req("POST", ACC + "/oauth2/g_authenticate", "username=u"), _Resp(302, self.CB))
+        self.assertEqual(cm.exception.detail, "no_state")
+
+    async def test_another_attempt_cannot_claim_it(self):
+        raw = self.arm("C", guard.VERIFY_PATH)
+        await self.send(_Req("POST", ACC + guard.VERIFY_PATH, raw), _Resp(302, self.CB))
+        other = guard.Permits()
+        self.assertFalse(other.claim_direct("C", self.CB), "the wrong attempt")
+        self.assertFalse(other.bound_code("c1"))
+
+    async def test_log_has_names_not_values(self):
+        raw = self.arm("C", guard.VERIFY_PATH)
+        with self.assertRaises(guard.Refused):
+            await self.send(_Req("POST", ACC + guard.VERIFY_PATH, raw), _Resp(302, self.CB + "&zz=SECRET"))
+        self.assertNotIn("SECRET", repr(self.log))
+        self.assertNotIn("c1", repr(self.log))
+        self.assertIn(("refused", "POST", "accounts.brillion.geappliances.com", guard.VERIFY_PATH, "callback",
+                       "unknown_key", "code", "expires_in", "unknown"), self.log)
+
+
 class CallbackTests(unittest.TestCase):
     CB = guard.REDIRECT_SCHEME + "://oauth/redirect"
 
     def test_ours_with_our_state(self):
         self.assertEqual(guard.callback(self.CB + "?code=c1&state=s1", "s1"), ("ok", "c1"))
         self.assertEqual(guard.callback(self.CB + "?state=s1&code=c1", "s1"), ("ok", "c1"))
+
+    def test_real_shape_with_and_without_state(self):
+        """GE's recorded reply (code, expires_in): ok with our state; without one only when the caller
+        passes stateless_ok for that one response; expires_in never decides anything."""
+        real = self.CB + "?code=c1&expires_in=600"
+        self.assertEqual(guard.callback(real + "&state=s1", "s1"), ("ok", "c1"))
+        self.assertEqual(guard.callback(real, "s1"), ("bad", None))
+        self.assertEqual(guard.classify(real, "s1").reason, "no_state")
+        v = guard.classify(real, "s1", stateless_ok=True)
+        self.assertEqual((v.verdict, v.code, v.reason, v.keys), ("ok", "c1", "ok_stateless", ("code", "expires_in")))
+        for exp in ("", "x", "-1", "99999999999999999999"):
+            self.assertEqual(guard.callback(self.CB + "?code=c1&expires_in=" + exp, "s1", stateless_ok=True),
+                             ("ok", "c1"), exp)
+
+    def test_a_present_state_never_falls_back_to_the_stateless_rule(self):
+        for q, why in (("?code=c1&expires_in=600&state=s2", "wrong_state"),
+                       ("?code=c1&expires_in=600&state=", "empty_state"),
+                       ("?code=c1&state=s1&state=s1", "duplicate_key"),
+                       ("?code=c1&state=s1&state=s2", "duplicate_key")):
+            v = guard.classify(self.CB + q, "s1", stateless_ok=True)
+            self.assertEqual((v.verdict, v.reason), ("bad", why), q)
+        self.assertEqual(guard.classify(self.CB + "?code=c1&state=s1", "", stateless_ok=True).verdict, "bad")
 
     def test_rejected(self):
         for loc in (self.CB + "?code=c1", self.CB + "?code=c1&state=s2", self.CB + "?code=&state=s1",
@@ -92,10 +244,43 @@ class CallbackTests(unittest.TestCase):
             self.assertEqual(guard.callback(loc, "s1"), ("bad", None), loc)
         self.assertEqual(guard.callback(self.CB + "?code=c1&state=", ""), ("bad", None))
 
+    def test_parser_rejects_with_a_fixed_reason(self):
+        real = "?code=c1&expires_in=600"
+        cases = {
+            self.CB + real + "&code=c2": "duplicate_key",
+            self.CB + "?code=c1&c%6Fde=c2&expires_in=600": "duplicate_key",
+            self.CB + real + "&expires_in=600": "duplicate_key",
+            self.CB + real + "&scope=x": "unknown_key",
+            self.CB + real + "&error=x": "error_key",
+            self.CB + "?code=&expires_in=600": "no_code",
+            self.CB + "?expires_in=600": "no_code",
+            self.CB + real + "#f": "fragment",
+            self.CB + real + "&&x": "malformed_query",
+            self.CB + "?code": "malformed_query",
+            guard.REDIRECT_SCHEME + "://u@oauth/redirect" + real: "address",
+            guard.REDIRECT_SCHEME + "://oauth:443/redirect" + real: "address",
+            guard.REDIRECT_SCHEME + "://OAUTH/redirect" + real: "address",
+            guard.REDIRECT_SCHEME.upper() + "://oauth/redirect" + real: "address",
+            guard.REDIRECT_SCHEME + "://oauth/redirect/" + real: "address",
+            guard.REDIRECT_SCHEME + "://oauth/redirect": "address",
+            "https://evil.example/cb" + real: "foreign",
+            "/oauth2/auth?error=x": "foreign",
+        }
+        for loc, why in cases.items():
+            v = guard.classify(loc, "s1", stateless_ok=True)
+            self.assertEqual((v.verdict, v.code, v.reason), ("bad", None, why), loc)
+        self.assertEqual(guard.classify(self.CB + "?", "s1", stateless_ok=True).verdict, "bad")
+
+    def test_log_keys_are_names_only(self):
+        v = guard.classify(self.CB + "?code=SECRET&expires_in=600&scope=SECRET2&x%40y=1", "s1", stateless_ok=True)
+        self.assertEqual(v.keys, ("code", "expires_in", "unknown", "unknown"))
+        self.assertNotIn("SECRET", repr((v.reason, v.keys)))
+
     def test_ordinary_hops(self):
         for loc in ("/oauth2/auth?client_id=x&response_type=code", guard.CHOOSER_PATH, "",
                     ACC + "/oauth2/auth"):
             self.assertEqual(guard.callback(loc, "s1"), ("none", None), loc)
+            self.assertEqual(guard.callback(loc, "s1", stateless_ok=True), ("none", None), loc)
 
 
 class FrameTests(unittest.TestCase):
