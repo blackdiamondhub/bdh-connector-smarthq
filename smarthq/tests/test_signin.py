@@ -37,6 +37,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.store = Store(os.path.join(self.tmp, "smarthq.json"))
         self.vault = fg.FakeVault()
         self.pushes, self.tokens = [], []
+        self.skew = 0.0                       # the accounts' wall clock runs this far ahead (after_fence)
         self.cap = Capture()
         logging.getLogger().addHandler(self.cap)
         self.old_level = logging.getLogger().level
@@ -62,9 +63,17 @@ class Base(unittest.IsolatedAsyncioTestCase):
             self.tokens.append(tok)
 
         a = si.Account(self.store, self.vault, session_kw=self.srv.session_kw(), on_token=on_token,
-                       notify=self.outbox_signin)
+                       notify=self.outbox_signin, wall=self.wall)
         self.accounts = getattr(self, "accounts", []) + [a]
         return a
+
+    def wall(self):
+        return time.time() + self.skew
+
+    def after_fence(self):
+        """Every token write sent so far is past its latest possible commit (review r13 item 1): a vault read
+        from now on may show it absent."""
+        self.skew += getattr(si, "WRITE_FENCE_S", 120) + 1
 
     def outbox_signin(self, reason, occ, cred_mac, retry_at, at=None):
         """Stands in for Outbox.signin: one item per (reason, occurrence), written in the same commit that takes
@@ -752,7 +761,10 @@ class FinishTests(Base):
         self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
         self.assertEqual(self.tokens, [])
         # The failed RPC may have landed, so the marker waits for the vault's answer at the next poll: here it
-        # didn't land, and the marker goes with no push (a tap caused it).
+        # didn't land, and (once the write fence has passed) the marker goes with no push (a tap caused it).
+        await a.poll()
+        self.assertIsNotNone(self.store.data["pending"], "inside the write fence: the write may still land")
+        self.after_fence()
         await a.poll()
         self.assertIsNone(self.store.data["pending"])
         self.assertEqual((a.state(), a.acct.get("last_error")), ("needs_mfa", "finish_failed"))
@@ -1026,6 +1038,7 @@ class FinishTests(Base):
         doc0 = copy.deepcopy(self.store.data)
         await a.close()
         docs = []
+        self.after_fence()
         b, pushed = await self.restart_from(doc0, capture=docs)
         self.assertEqual(pushed, ["signed_out"])
         self.assertEqual((b.state(), b.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
@@ -1265,6 +1278,7 @@ class FinishTests(Base):
         a.finish_task.cancel()
         self.vault.fail_writes = 0
         n = self.ge_requests()
+        self.after_fence()
         b = self.account()
         await b.start()
         self.assertEqual((b.state(), b.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
@@ -1352,23 +1366,26 @@ class FinishTests(Base):
         self.assertEqual(self.ge_requests(), n)
 
     async def test_a_restart_after_a_first_sign_in_give_up_pushes_nothing_more(self):
-        # Review r5 item 2: the give-up settles the marker with its signed_out outcome in one commit, so a
-        # restart with the write still uncommitted neither reconciles nor pushes again.
+        # Review r5 item 2, r13 item 2: the give-up commits its signed_out outcome with the marker (kept, the
+        # writes may still land inside the write fence, and marked as pushed) in one commit, so a restart that
+        # then finds the write absent clears the marker and pushes nothing again.
         a = await self.first_lost(give_up_s=0.2)
         for _ in range(100):
             if not a.save_lost():
                 break
             await asyncio.sleep(0.02)
         self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
-        self.assertIsNone(self.store.data["pending"])
         occ = a.acct.get("occurrence_id")
+        self.assertEqual(self.store.data["pending"]["signed_out"], occ)
         await a.close()
         n = self.ge_requests()
+        self.after_fence()
         b = self.account()
         await b.start()
         st = b.account_state("c1")
         self.assertEqual((st.state, st.mfa_reason, st.last_error), ("needs_mfa", "signed_out", ""))
         self.assertTrue(st.challenge)
+        self.assertIsNone(self.store.data["pending"])
         self.assertEqual(b.acct.get("occurrence_id"), occ, "the same occurrence")
         self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
         self.assertEqual(self.ge_requests(), n)
@@ -1418,6 +1435,159 @@ class FinishTests(Base):
         self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
         self.assertEqual(self.ge_requests(), n)
 
+    # -- the write fence (review r13 item 1) and the give-up's one push (r13 item 2) ----------------------------
+    async def marked_finish_cut_off(self):
+        """A tapped sign-in whose fenced writes all failed in transit (any may still commit), its process gone."""
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 99
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await asyncio.sleep(0.2)
+        a.finish_task.cancel()
+        await asyncio.sleep(0)
+        self.vault.fail_writes = 0
+        self.assertGreater(self.store.data["account"]["write_fence"], self.wall(), "the fence is on disk")
+        await a.close()
+
+    async def test_recovery_inside_the_write_fence_waits_for_a_late_write(self):
+        # The reviewer's sequence: recovery reads "absent", then the write that was still on its way commits.
+        # Inside the fence the read can't settle the marker: no signed_out, no challenge; the late write is
+        # found at the next poll and the account resumes, with no push and no GE request.
+        await self.marked_finish_cut_off()
+        n = self.ge_requests()
+        b = self.account()
+        await b.start()                                  # reads the vault: nothing there yet
+        self.assertIsNotNone(self.store.data["pending"], "an absent read inside the fence settles nothing")
+        self.assertEqual(self.pushes, [])
+        self.assertFalse(b.account_state(self.vault.cred_rev).challenge, "no challenge while recovery is owed")
+        self.land_marked_token()                         # the late write commits after that read
+        await b.poll()
+        self.assertEqual((b.state(), b.acct.get("last_error")), ("ok", ""))
+        self.assertEqual(b.token, "RT-SECRET-1")
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual((self.pushes, self.ge_requests()), ([], n))
+
+    async def test_recovery_after_the_write_fence_trusts_an_absent_read(self):
+        # The other side: once the fence has passed, no write can still commit, so an absent read signs out
+        # (one push for the restart that lost the session).
+        await self.marked_finish_cut_off()
+        b = self.account()
+        await b.start()
+        self.assertEqual(self.pushes, [])
+        self.after_fence()
+        await b.poll()
+        self.assertEqual((b.state(), b.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual([p[0] for p in self.pushes], ["signed_out"])
+        self.assertTrue(b.account_state(self.vault.cred_rev).challenge)
+
+    async def test_a_give_up_inside_the_write_fence_keeps_the_marker_for_a_late_write(self):
+        # The writer gives up right after its own writes (inside their fence) with the vault readable and the
+        # token not there yet: signed out (its one push), the marker kept. The late write then commits and the
+        # next poll resumes on it, with no further push.
+        a = await self.first_lost(give_up_s=0.3)
+        for _ in range(100):
+            if not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual((a.state(), a.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
+        self.assertIsNotNone(self.store.data["pending"], "an absent read inside the fence keeps the marker")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.land_marked_token()
+        n = self.ge_requests()
+        await a.poll()
+        self.assertEqual((a.state(), a.acct.get("last_error")), ("ok", ""))
+        self.assertEqual(a.token, "RT-SECRET-1")
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertEqual(self.ge_requests(), n)
+
+    async def test_a_give_up_after_the_write_fence_clears_the_marker(self):
+        # The writer's last write is past its fence when it gives up: an absent read is trusted, the marker goes
+        # with the signed_out outcome in one commit.
+        a = await self.first_lost()
+        self.after_fence()
+        si.SAVE_LOST_GIVE_UP_S = 0                       # (first_lost restores it)
+        for _ in range(100):
+            if not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual((a.state(), a.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertTrue(a.account_state("c1").challenge)
+
+    async def give_up_kept_marker(self, crash_before_outbox=False):
+        a = await self.first_lost(give_up_s=0.2)
+        self.crash_before_outbox = crash_before_outbox
+        for _ in range(100):
+            if not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertIsNotNone(self.store.data["pending"], "kept: the writes may still land")
+        occ = self.store.data["account"]["occurrence_id"]
+        await a.close()
+        return occ
+
+    async def test_a_kept_marker_found_absent_after_a_restart_pushes_nothing_more(self):
+        # Review r13 item 2: the give-up's signed_out went out (the outbox took it); a restart then finds the kept
+        # marker's write absent. The marker goes; the restart is not a second signed_out.
+        occ = await self.give_up_kept_marker()
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.after_fence()
+        for _ in range(2):
+            b = self.account()
+            await b.start()
+            st = b.account_state("c1")
+            self.assertEqual((st.state, st.mfa_reason, st.last_error), ("needs_mfa", "signed_out", ""))
+            self.assertTrue(st.challenge)
+            await b.close()
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertEqual(self.pushes[-1][1], occ)
+
+    async def test_a_kept_marker_found_absent_before_the_outbox_took_the_push_pushes_once(self):
+        # Review r13 item 2: the process died after the give-up's commit but before the outbox took its intent. The
+        # restart replays that intent (one push) and, finding the write absent, clears the marker without another.
+        occ = await self.give_up_kept_marker(crash_before_outbox=True)
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"], "the process died before the outbox write")
+        self.assertEqual(self.store.data["account"]["push"]["reason"], "signed_out")
+        self.crash_before_outbox = False
+        self.after_fence()
+        for _ in range(2):
+            b = self.account()
+            await b.start()
+            self.assertEqual((b.state(), b.acct.get("mfa_reason")), ("needs_mfa", "signed_out"))
+            await b.close()
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertEqual(self.pushes[-1][1], occ, "the give-up's own occurrence")
+        self.assertIsNone(self.store.data["account"].get("push"))
+
+    async def test_a_restart_inside_the_write_fence_makes_no_password_sign_in(self):
+        # Review r13, the other vault-read trust point: an automatic sign-in's write failed in transit and the
+        # process died. A restart that reads no token inside the fence must not start a password sign-in (the
+        # write may still land); once it does, the next poll resumes on it.
+        self.fake.mfa = False
+        self.vault.fail_writes = 99
+        a = self.account()
+        await a.start()
+        name, mac = a.record_name, a.cred_mac
+        self.assertIsNone(self.vault.data.get(name))
+        await a.close()
+        self.vault.fail_writes = 0
+        self.forget_passwords()
+        pw = self.pw_posts()
+        b = self.account()
+        await b.start()
+        self.assertEqual(self.pw_posts(), pw, "no password sign-in while a write may still land")
+        self.vault.data[name] = json.dumps({"cred_mac": mac, "refresh_token": "RT-SECRET-1", "saved_at": 1})
+        self.vault.revs[name] = 1
+        await b.poll()
+        self.assertEqual(b.state(), "ok")
+        self.assertEqual(b.token, "RT-SECRET-1")
+        self.assertEqual(self.pw_posts(), pw)
+
     async def test_first_sign_in_recovery_has_no_durable_half_state(self):
         # Review r6 item 1: recovery clears lost_rev and sets ok in one write, so a restart at any of its
         # writes resumes ok, never signs out.
@@ -1465,6 +1635,7 @@ class FinishTests(Base):
     async def test_a_restart_in_first_sign_in_save_lost_signs_out_once(self):
         a = await self.first_lost()
         await a.close()
+        self.after_fence()
         b = self.account()
         await b.start()
         self.assertEqual((b.state(), b.acct.get("last_error")), ("needs_mfa", ""))

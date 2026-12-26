@@ -67,6 +67,15 @@ SAVE_LOST_GIVE_UP_S = 3600  # save_lost: how long the background writer keeps tr
 SAVE_LOST_ERROR = "save_failed"
 TAP_VAULT_WAIT_S = 2       # a tap waits this long behind a lock holder's vault RPC, then answers error (r11 item 1)
 TAP_LOCK_TICK_S = 0.05
+# The time fence (review r13 item 1, #592 ruling 8080911406). A fenced secrets.set the SDK gave up on can still
+# commit later: the hub runs it in a daphne worker thread that a client disconnect doesn't stop
+# (broker/views.py:110), its transaction waits on the install-row lock with no timeout
+# (broker/rpc.py:168-169, 283-291) and the default database has no statement_timeout or lock_timeout
+# (BlackDiamondHub/settings.py:271-282; the pool's 10 s timeout, :267, bounds only getting a connection).
+# So the hub has no hard limit and this is the conservative bound: a vault read shows a token write as absent
+# only if the read started at least this long after that write was sent. Persisted as account["write_fence"]
+# (wall time) before each write, so it also covers a write in flight when the process died.
+WRITE_FENCE_S = 120
 
 PUSHED = {"bad_credentials", "needs_terms", "needs_consent", "mfa_unsupported", "refused"}
 NO_AUTO = {"needs_mfa", "mfa_locked", "bad_credentials", "mfa_unsupported"}
@@ -533,7 +542,9 @@ class Account:
     async def _marker_verdict(self, marker):
         """The vault on the pending marker: ("ok", token, rev) when the marked write (or a newer one) is there
         for these credentials, ("absent", None, 0) when it certainly isn't, ("unknown", None, 0) when the vault
-        can't tell yet (a failed read, a record from another save, a tap or a newer marker in between)."""
+        can't tell yet (a failed read, a record from another save, a tap or a newer marker in between, or a read
+        that a token write sent before it could still overtake: the time fence, review r13 item 1)."""
+        started = self.wall()
         try:
             rec = await self._vcall(self.vault.record, marker["name"])
         except _vault.Unsupported:
@@ -548,7 +559,21 @@ class Account:
         rev = rec.rev or 0
         if token and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"])) or rev > marker["rev"]):
             return "ok", token, rev
+        if self._fenced(started):
+            log.info("a token write may still land: the vault is asked again after the write fence")
+            return "unknown", None, 0
         return "absent", None, 0
+
+    def _fenced(self, started):
+        """A vault read that started at ``started`` (wall) can't show a token write as absent: a write sent less
+        than WRITE_FENCE_S before it may still commit after it (review r13 item 1)."""
+        return started < (self.acct.get("write_fence") or 0)
+
+    def _fence_write(self):
+        """Before a token write leaves: its latest possible commit, on disk first (a restart keeps it)."""
+        until = self.wall() + WRITE_FENCE_S
+        if until > (self.acct.get("write_fence") or 0):
+            self._set(write_fence=until)
 
     async def _recover(self):
         """The pending marker against the vault: "ok", "failed", "deferred" or "dropped" (another account's)."""
@@ -573,6 +598,14 @@ class Account:
                 await self.on_token(token)
             return "ok"
         self._marker_maybe_landed = False   # the vault answered: nothing of the marker's landed
+        if marker.get("signed_out"):
+            # The writer's give-up already sent this marker's signed_out push (review r13 item 2): the marker
+            # goes, nothing else, before or after a restart.
+            self.token = None
+            self.finish_id = None
+            self.store.commit(lambda d: d.__setitem__("pending", None))
+            self.inherited_marker = False
+            return "failed"
         if self.inherited_marker:
             await self._save_failed()   # a restart lost the session (R11-1): one signed_out push
         else:
@@ -719,6 +752,7 @@ class Account:
             return
         if self.state() in NO_AUTO:
             return
+        started = self.wall()
         try:
             rec = await self._vcall(self.vault.record, self.record_name)
         except _vault.Unsupported:
@@ -738,6 +772,11 @@ class Account:
             self.retry_resume = "resume"
             return
         token = self._token_from(rec)
+        if not token and self._fenced(started):
+            # A token write sent before this read may still land (review r13): no password sign-in yet.
+            log.info("no saved token yet, but a write may still land: checking again after the write fence")
+            self.retry_resume = "resume"
+            return
         if token:
             self.token = token
             if self.state() != "ok":
@@ -750,6 +789,7 @@ class Account:
         await self._auto_signin(reason=reason)
 
     async def _reconcile_lost(self):
+        started = self.wall()
         try:
             rec = await self._vcall(self.vault.record, self.record_name)
         except _vault.Unsupported:
@@ -772,6 +812,12 @@ class Account:
             self._enter("ok", extra={"rev": rec.rev, "lost_rev": None})   # one write (review r6 item 1)
             if self.on_token is not None:
                 await self.on_token(token)
+            return
+        if self._fenced(started):
+            # The writer's last write (from before the restart) may still land (review r13): still save_lost,
+            # asked again after the write fence.
+            log.info("save_lost: a write may still land: checking again after the write fence")
+            self.retry_resume = "resume"
             return
         self._lost_gives_up()
 
@@ -869,6 +915,10 @@ class Account:
                                 lost_rev=None, push=intent)
             if not keep_marker:
                 d["pending"] = None
+            elif d.get("pending") is not None:
+                # The kept marker has had its signed_out push (review r13 item 2): recovery finding it absent
+                # later only clears it, before or after a restart.
+                d["pending"]["signed_out"] = occ
         if not keep_marker:
             self._marker_maybe_landed = False
         self.store.commit(mut)
@@ -987,6 +1037,7 @@ class Account:
         value = json.dumps({"cred_mac": self.cred_mac, "refresh_token": token, "saved_at": int(self.wall())})
         self._last_write_unknown = False
         for _ in range(attempts):
+            self._fence_write()
             try:
                 res = await self._vcall(self.vault.write, self.record_name, value, rev, cred_rev)
             except _vault.Unsupported:

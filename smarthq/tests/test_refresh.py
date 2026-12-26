@@ -3,6 +3,7 @@ revocation; 429, 5xx, other 4xx and the network are transient and never lead to 
 rotated token may wait for its vault write at a time, across proactive refresh and reconnect."""
 import asyncio
 import datetime
+import json
 import time
 
 from smarthq.connector import client as cl
@@ -419,12 +420,33 @@ class GateTests(RefreshBase):
     async def test_save_lost_across_a_restart_is_signed_out_with_one_more_push(self):
         a, _ = await self.lost()
         await a.close()
+        self.after_fence()
         b = self.account()
         await b.start()
         st = b.account_state("c1")
         self.assertEqual((st.state, st.mfa_reason, st.last_error), ("needs_mfa", "signed_out", ""))
         self.assertTrue(st.challenge)
         self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
+
+    async def test_a_restart_in_save_lost_inside_the_write_fence_waits_for_the_writers_last_write(self):
+        # Review r13: the writer's last write was still on its way when the process died. A restart inside the
+        # fence that reads nothing newer stays save_lost (no signed_out); the write lands and the poll resumes.
+        a, _ = await self.lost()
+        lost_rev, name, mac = a.acct.get("lost_rev"), a.record_name, a.cred_mac
+        await a.close()
+        self.vault.fail_writes = 0
+        b = self.account()
+        await b.start()
+        self.assertTrue(b.save_lost())
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
+        self.vault.data[name] = json.dumps({"cred_mac": mac, "refresh_token": "RT-SECRET-2", "saved_at": 1})
+        self.vault.revs[name] = lost_rev + 1
+        await b.poll()
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", ""))
+        self.assertEqual(b.token, "RT-SECRET-2")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
 
     async def test_a_restart_after_the_writer_committed_but_before_recovery_resumes_ok(self):
@@ -553,6 +575,7 @@ class GateTests(RefreshBase):
         self.assertTrue(b.save_lost())
         self.assertEqual(b.account_state("c1").challenge, "")
         self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
+        self.after_fence()
         await b.poll()                                 # the next poll reads again: not saved, so signed out
         st = b.account_state("c1")
         self.assertEqual((st.state, st.last_error), ("needs_mfa", ""))
