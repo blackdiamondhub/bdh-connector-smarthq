@@ -410,10 +410,47 @@ class GateTests(RefreshBase):
         self.assertEqual(res.outcome, "busy")
         self.assertEqual(res.retry_at, a.acct.get("write_fence"))
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw, "no sign-in inside the fence")
+        # The card shows the wait instead of a Send code that would fail (lead ruling on r14).
+        self.assertEqual(a.account_state("c1").hold_until, a.acct.get("write_fence"))
         self.after_fence()
+        # Past the fence the write is still unsettled until a poll has read the vault (review r15): still busy.
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "busy")
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw)
+        self.assertTrue(a.account_state("c1").hold_until)
+        await a.poll()                                # confirmed absent
+        self.assertIsNone(a.account_state("c1").hold_until)
         await self.tap(a, "mfa_send")
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw + 1, "Send signs in again")
         self.assertEqual(len(self.pushes), 2)
+
+    async def test_a_given_up_token_that_commits_inside_the_fence_is_reused_without_a_password(self):
+        # Review r15: the writer gives up with no marker, Send is busy, the rotated token commits inside the
+        # fence. After the fence the poll reads the vault and resumes on it: no password POST, no further push.
+        a, _ = await self.lost(give_up_s=0.2)
+        for _ in range(100):
+            if not a.save_lost():
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(a.state(), "needs_mfa")
+        self.forget_passwords()
+        pw = self.fake.count("/oauth2/g_authenticate")
+        self.assertEqual((await self.tap(a, "mfa_send")).outcome, "busy")
+        rev = a.acct.get("write_fence_rev")
+        self.assertTrue(rev)
+        self.land(a.record_name, a.cred_mac, rev)     # the given-up write commits inside the fence
+        self.after_fence()
+        self.assertEqual((await self.tap(a, "mfa_send")).outcome, "busy", "not before the poll has read")
+        await a.poll()
+        st = a.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", ""))
+        self.assertEqual(a.token, "RT-SECRET-2")
+        self.assertEqual(self.tokens[-1], "RT-SECRET-2")
+        self.assertEqual(a.acct.get("rev"), rev)
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw, "no password POST")
+        self.assertEqual([p[0] for p in self.pushes], ["save_lost", "signed_out"])
+        await a.poll()
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw)
 
     async def test_save_lost_then_ge_rejects_the_held_token_is_signed_out(self):
         a, _ = await self.lost()

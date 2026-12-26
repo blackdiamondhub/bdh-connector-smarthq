@@ -76,6 +76,7 @@ TAP_LOCK_TICK_S = 0.05
 # only if the read started at least this long after that write was sent. Persisted as account["write_fence"]
 # (wall time) before each write, so it also covers a write in flight when the process died.
 WRITE_FENCE_S = 120
+SETTLE_WAIT_S = 60         # after the fence, a password sign-in waits for the next poll's vault read (r15)
 
 PUSHED = {"bad_credentials", "needs_terms", "needs_consent", "mfa_unsupported", "refused"}
 NO_AUTO = {"needs_mfa", "mfa_locked", "bad_credentials", "mfa_unsupported"}
@@ -667,6 +668,9 @@ class Account:
             reason = held[1] if isinstance(held, tuple) else self.acct.get("mfa_reason") or "first"
             await self._resume_or_gate(reason=reason)
             return
+        if self.token is None and self.cred_mac and self._unconfirmed_rev() and not self._fenced(self.wall()):
+            if await self._settle_unconfirmed():
+                return
         if not self.retry_auto or self.token is not None or self.attempt is not None or not self.cred_mac:
             return
         allowed = ("starting", "refused") + tuple(self.retry_allow or ())
@@ -825,6 +829,38 @@ class Account:
                 await self.on_token(token)
             return
         await self._auto_signin(reason=reason)
+
+    async def _settle_unconfirmed(self):
+        """Review r15: a token write whose outcome this account never saw (a writer that gave up, a reply lost)
+        and whose fence has passed, read once in the poll. A newer token for these credentials is used (ok, no
+        password sign-in); otherwise the write is settled as never landed and Send code may sign in. Returns True
+        when the poll should stop here (a token was activated, or the vault couldn't tell)."""
+        if self.tapping or (self.finish_task is not None and not self.finish_task.done()):
+            return True
+        started = self.wall()
+        try:
+            rec = await self._vcall(self.vault.record, self.record_name)
+        except _vault.Unsupported:
+            self.unavailable = True
+            return True
+        except Exception as exc:
+            log.info("session record read failed: %s", type(exc).__name__)
+            return True   # still busy; the next poll reads again
+        if not self._record_current(rec) or self._fenced(started) or self.token is not None:
+            return True   # another save, a new write sent meanwhile, or a token found by another path
+        token = self._token_from(rec)
+        rev = rec.rev or 0
+        if token and rev > self._settled_rev():
+            log.info("the token was saved after all: laundry alerts resume")
+            self.token = token
+            self._commit_ok(rev, by_tap=False)
+            self._set(write_fence_rev=0)
+            if self.on_token is not None:
+                await self.on_token(token)
+            return True
+        log.info("no newer token was saved: a sign-in may go ahead")
+        self._set(write_fence_rev=0)
+        return False
 
     async def _reconcile_lost(self):
         started = self.wall()
@@ -1102,10 +1138,13 @@ class Account:
         busy = self._hold("busy")
         if busy:
             return "busy", busy
-        if self._newer_may_land(now, self._settled_rev()):
-            # A token write newer than any token known dead or saved may still land (review r14 item 1):
-            # no password sign-in, automatic or tapped, until its fence has passed.
-            return "busy", self.acct.get("write_fence")
+        if self._unconfirmed_rev():
+            # A token write newer than any token known dead or saved may have landed (review r14 item 1, r15):
+            # no password sign-in, automatic or tapped, until its fence has passed and a poll has read the vault
+            # after it (the read runs in the poll, never in a tap: the tap holds the hub's install-row lock).
+            if self._fenced(now):
+                return "busy", self.acct.get("write_fence")
+            return "busy", now + SETTLE_WAIT_S
         times = sorted(t for t in self.store.data["limits"]["passwords"] if now - t < DAY)
         if len(times) >= PASSWORDS_DAY:
             return "daily_limit", times[0] + DAY
@@ -1349,6 +1388,8 @@ class Account:
             att = self._live_attempt()
             stage = "code" if att is not None and att.stage == "code" else "send"
             hold = max(self._hold("too_many") or 0, self._hold("locked") or 0)
+            if stage == "send":
+                hold = max(hold, self._fence_hold(now))
             kw.update(mfa_stage=stage, mfa_reason=acct.get("mfa_reason") or "first",
                       challenge=self._challenge(cred_rev, "mfa", stage), purpose="mfa")
             if hold:
@@ -1370,7 +1411,17 @@ class Account:
             if hold:
                 kw["hold_until"] = hold
             return ap.AccountState("mfa_locked", **kw)
+        if state in ("mfa_unsupported", "bad_credentials"):
+            fence = self._fence_hold(now)
+            if fence:
+                kw["hold_until"] = fence
         return ap.AccountState(state, **kw)
+
+    def _fence_hold(self, now):
+        """When Send code (a password sign-in) is refused as busy because a newer token write may have landed
+        (review r14 item 1, lead ruling; r15): its end, shown on the card so the button waits instead of failing."""
+        refused = self._password_refusal(now) if self._unconfirmed_rev() else None
+        return refused[1] if refused is not None and refused[0] == "busy" else 0
 
     # -- the account_accept hook -------------------------------------------------------------------------
     async def accept(self, challenge, cred_rev, mono_deadline, action, code=None, tap=None):
