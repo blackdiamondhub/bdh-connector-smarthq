@@ -23,7 +23,7 @@ from broker.models import AppInstall, AuditEntry
 
 APP = "smarthq"
 EMAIL = "stefan.real@example.com"   # the fake's fixed test values (never printed)
-PASSWORDS = {"X": "gate-pw-X1", "Y": "gate-pw-Y2", "Z": "gate-pw-Z3", "main": "hunter2-Pw"}
+PASSWORDS = {"X": "gate-pw-X1", "Y": "gate-pw-Y2", "Z": "gate-pw-Z3", "W": "gate-pw-W4", "main": "hunter2-Pw"}
 CODES = {"good": "123456", "wrong": " 9 4 7 1 2 6\r\n", "bad_format": "12a456"}
 WRONG_RE = re.compile(r"9\s*4\s*7\s*1\s*2\s*6")
 STATE_DIR = "/tmp/gate-hubmode"
@@ -79,13 +79,40 @@ def card(c, slot):
             "text": text[:160], "t0": round(t0, 3), "t1": round(time.time(), 3)}
 
 
-def save(c, password):
+def wait_file(path, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def save(c, password, ready_file=None, go_file=None):
+    """The real Settings POST. With ``go_file``: load the page first, write ``ready_file``, and POST only once
+    ``go_file`` exists, so the harness can start the save at a chosen moment (a tap held at its dispatch)."""
     form = page_form(c, SETTINGS_URL)
     form.update(email=[EMAIL], password=[PASSWORDS[password]])
+    went = None
+    if go_file:
+        with open(ready_file, "w") as f:
+            f.write(str(time.time()))
+        went = wait_file(go_file, 120)
     t0 = time.time()
     r = c.post(SETTINGS_URL, form)
     return {"status": r.status_code, "saved": "saved=1" in r.get("Location", ""), "t0": round(t0, 3),
-            "t1": round(time.time(), 3)}
+            "t1": round(time.time(), 3), "go": went}
+
+
+def setting(c, key, values):
+    """A Settings POST that changes one ordinary setting (email kept, password left blank: no credential
+    change)."""
+    form = page_form(c, SETTINGS_URL)
+    form[key] = list(values)
+    form["email"] = [EMAIL]
+    form["password"] = [""]
+    r = c.post(SETTINGS_URL, form)
+    return {"status": r.status_code, "saved": "saved=1" in r.get("Location", ""), "key": key, "values": values}
 
 
 def page_form(c, url):
@@ -136,11 +163,24 @@ def page_form(c, url):
     return f.d
 
 
-def tap(c, slot, action, code=None, variant="lan"):
+def tap(c, slot, action, code=None, variant="lan", hold_file=None):
+    """A tap through the hub's own view. With ``hold_file``: the moment the view reaches its dispatch (the
+    install row locked, the signed call to the app about to go) is written there, so the harness knows the
+    tap is held there (the app is paused, so the call waits in flight) before it starts the save."""
     chal = open(os.path.join(STATE_DIR, f"chal-{slot}")).read().strip()
     body = {"action": action, "challenge": chal}
     if code is not None:
         body["code"] = CODES[code]
+    if hold_file:
+        from broker import remote as _remote  # hub_settings.account imports it inside the view
+
+        real = _remote.signed_request
+
+        def marked(*a, **kw):
+            with open(hold_file, "w") as f:
+                f.write(str(round(time.time(), 3)))
+            return real(*a, **kw)
+        _remote.signed_request = marked
     t0 = time.time()
     r = c.post(TAP_URL, body, **VARIANTS[variant])
     t1 = time.time()
@@ -176,10 +216,14 @@ if PHASE == "card":  # noqa: F821
     out(card(client(), ARG.get("slot", "a")))
 
 elif PHASE == "tap":  # noqa: F821
-    out(tap(client(), ARG.get("slot", "a"), ARG["action"], ARG.get("code"), ARG.get("variant", "lan")))
+    out(tap(client(), ARG.get("slot", "a"), ARG["action"], ARG.get("code"), ARG.get("variant", "lan"),
+            ARG.get("hold_file")))
 
 elif PHASE == "save":  # noqa: F821
-    out(save(client(), ARG["password"]))
+    out(save(client(), ARG["password"], ARG.get("ready_file"), ARG.get("go_file")))
+
+elif PHASE == "setting":  # noqa: F821
+    out(setting(client(), ARG["key"], ARG["values"]))
 
 elif PHASE == "listen":  # noqa: F821 - Listen On for the named proposals, through the Machines card
     c = client()

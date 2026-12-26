@@ -66,13 +66,12 @@ row("admit-sensor", "§2/§5.3 G-admit: an undeclared sensor sent by the install
     and S("A.stored")["stored"] == 0,
     lambda: f"exec: {S('A.exec')['exec'].strip()[-80:]!r}; hub: {S('A.exec')['hub_log'][-2:]}; "
             f"stored {S('A.stored')['stored']}")
-row("admit-unbound", "§2: an event on an unbound machine reaches the connector and leaves nothing: no appliance, no "
-    "reading, no pop-up/push/speech",
-    lambda: S("A.unbound")["pass"] and any("to=" in e["what"] and not e["what"].endswith("to=0")
-                                           for e in notes("A.left_events", "set 02 0x2000")),
-    lambda: f"{S('A.unbound')['rows']}; ops since {S('A.unbound')['ops_since']}; "
-            f"fake {[e['what'] for e in notes('A.left_events', 'set 02')]}")
-
+row("admit-unbound", "§2: an event on an unbound machine (a run long enough to arm a pop-up, over 60 s) reaches the "
+    "connector and leaves nothing: no appliance, no reading, no pop-up/push/speech",
+    lambda: S("A.unbound")["pass"] and S("A.left_run")["finished"] - S("A.left_run")["started"] >= 60
+    and any("to=" in e["what"] and not e["what"].endswith("to=0") for e in notes("A.left_events", "set 02 0x2000")),
+    lambda: f"run {round(S('A.left_run')['finished'] - S('A.left_run')['started'])} s; {S('A.unbound')['rows']}; "
+            f"ops since {S('A.unbound')['ops_since']}; fake {[e['what'] for e in notes('A.left_events', 'set 02')]}")
 # -- B. freshness
 marks = S("B.marks") if "B.marks" in steps else {}
 cmarks = S("C.marks") if "C.marks" in steps else {}
@@ -152,46 +151,114 @@ row("crash-after", "§4.4 crash after the commit, before the send (broker down: 
     lambda: S("D2.committed")["read"] and S("D2.committed")["rows"] and ops("D2.ops", "alerts.push:ok") == 1
     and ops("D2.ops", "alerts.push:denied") == 0,
     lambda: f"committed {S('D2.committed')}; ops {S('D2.ops')['counts']}")
-row("crash-disconnect", "§4.4 disconnect between the finish and the send: dropped",
-    lambda: "off" in S("D3.off") and ops("D3.ops", "alerts.push:ok") == 0 and S("D3.relisten")["outcomes"],
-    lambda: f"ops {S('D3.ops')['counts']}")
-row("crash-rebind", "§4.4 disconnect -> connect (same key, new binding_gen) while held: dropped, nothing to the "
-    "new binding",
-    lambda: S("D4.on")["gen"] != S("D4.off")["gen"] and ops("D4.ops", "alerts.push:ok") == 0,
-    lambda: f"gen {S('D4.off')['gen']} -> {S('D4.on')['gen']}; ops {S('D4.ops')['counts']}")
-lines.append(f"{'crash-unit':<16} INFO  §4.4 rows proven in app mode only (D's packaged tests): hub accepts and "
-             "connector crashes before recording (in_flight = shown), hub-restart duplicate, all spoken rows "
-             "(no speakers in the stack), test-hook stalls inside secrets_set")
+def rows_of(label):
+    v = S(label)
+    v = v.get("store", v)   # a cut step keeps the store under "store"
+    return v["rows"] if v["read"] else None
 
+
+def has_row(label, kind, typ, delivery, state):
+    return any(r[0] == kind and r[1] == typ and r[2] == delivery and r[3] == state for r in rows_of(label))
+
+
+def no_row(label, kind, typ, delivery):
+    return not any(r[0] == kind and r[1] == typ and r[2] == delivery for r in rows_of(label))
+
+
+row("crash-disconnect", "§4.4 disconnect between the finish and the send: the pop-up row is stored and held in /data "
+    "before the disconnect, then dropped without a send",
+    lambda: S("D3.block")["rules"] >= 1 and has_row("D3.held", "popup", "done", "popup", "pending")
+    and "off" in S("D3.off") and S("D3.unblock")["rules"] == 0 and ops("D3.ops", "alerts.push:ok") == 0
+    and no_row("D3.after", "popup", "done", "popup") and S("D3.relisten")["outcomes"],
+    lambda: f"held {rows_of('D3.held')}; after {rows_of('D3.after')}; ops {S('D3.ops')['counts']}")
+row("crash-rebind", "§4.4 disconnect -> connect (same key, new binding_gen) while held: the row is stored before, "
+    "then dropped, nothing to the new binding",
+    lambda: S("D4.block")["rules"] >= 1 and has_row("D4.held", "popup", "done", "popup", "pending")
+    and S("D4.on")["gen"] != S("D4.off")["gen"] and S("D4.unblock")["rules"] == 0
+    and ops("D4.ops", "alerts.push:ok") == 0 and no_row("D4.after", "popup", "done", "popup"),
+    lambda: f"gen {S('D4.off')['gen']} -> {S('D4.on')['gen']}; held {rows_of('D4.held')}; after "
+            f"{rows_of('D4.after')}; ops {S('D4.ops')['counts']}")
+row("crash-accepted", "§4.4/#592: the hub accepts the pop-up, the connector crashes before recording it (row "
+    "in_flight on disk): counted as shown after restart, never sent again",
+    lambda: S("G1.arm")["rules"] >= 2 and S("G1.cut")["audit_seen"] is not None
+    and has_row("G1.cut", "popup", "done", "popup", "in_flight") and ops("G1.ops", "alerts.push:ok") == 1
+    and no_row("G1.after", "popup", "done", "popup"),
+    lambda: f"store at the kill {S('G1.cut')['store']['rows']}; ops {S('G1.ops')['counts']}; after "
+            f"{rows_of('G1.after')}")
+row("crash-phonededupe", "§4.4: the hub accepts the phone push, the connector crashes before recording it: the retry "
+    "(same key) is deduped by the hub: one push",
+    lambda: S("G2.arm")["rules"] >= 2 and S("G2.cut")["audit_seen"] is not None
+    and any(r[0] == "done" and r[2] == "phone" and r[3] == "pending"
+            for r in S("G2.cut")["store"]["rows"])
+    and S("G2.ntfy")["title_known"] and S("G2.ntfy")["done_pushes"] == 1 and ops("G2.ops", "notify.phone:ok") >= 2,
+    lambda: f"store at the kill {S('G2.cut')['store']['rows']}; done pushes at the sink {S('G2.ntfy')['done_pushes']}; "
+            f"notify.phone calls {ops('G2.ops', 'notify.phone:ok')}; store {rows_of('G2.store')}")
+row("crash-hubrestart", "§4.4: the hub accepts the phone push, the hub restarts, the connector retries: one duplicate "
+    "(the accepted residual), recorded; then settled",
+    lambda: S("G3.arm")["rules"] >= 2 and S("G3.cut")["audit_seen"] is not None
+    and any(r[0] == "done" and r[2] == "phone" and r[3] == "pending" for r in S("G3.cut")["store"]["rows"])
+    and S("G3.hub")["healthy"] and S("G3.ntfy")["title_known"] and S("G3.ntfy")["done_pushes"] == 2
+    and ops("G3.ops", "notify.phone:ok") == 2 and no_row("G3.after", "done", "", "phone"),
+    lambda: f"store at the kill {S('G3.cut')['store']['rows']}; hub {S('G3.hub')}; done pushes {S('G3.ntfy')['done_pushes']} "
+            f"(1 + the residual duplicate); notify.phone calls {ops('G3.ops', 'notify.phone:ok')}; after {rows_of('G3.after')}")
+lines.append(f"{'crash-unit':<16} INFO  §4.4 rows proven in app mode (D's packaged tests), accepted there by the "
+             "#592 ruling: all spoken rows (no speakers in the stack, checked live at M6) and the test-hook stalls "
+             "inside secrets_set")
 
 # -- E. Accept
 def fake_terms(label):
     return notes(label, "POST /oauth2/terms/accept")
 
 
+def race(L):
+    """A held race (hub_stage.sh held_race): the tap was held at its dispatch with the install row locked, the
+    save started only then and was seen waiting on that lock before the app was released; then the order
+    hold < go <= save POST < tap returned. The tap's GE work (checked by the rows) lands before the save returns; the
+    tap's own HTTP return may trail the save's, as its transaction (the row lock) ends before its response."""
+    r, tap, save = S(f"{L}.race"), S(f"{L}.tap"), S(f"{L}.save")
+    ok = (r["held"] and r["ready"] and r["tx_lock"] >= 1 and r["tap_running"] and r["save_waiting"] >= 1
+          and r["save_running"] and save["go"] and save["status"] == 302
+          and r["paused_at"] < tap["t0"] + 1 and r["hold_at"] - tap["t0"] < 8
+          and r["hold_at"] < r["go_at"] <= save["t0"] + 0.5 and save["t0"] < tap["t1"] and save["t0"] < save["t1"])
+    return ok, (f"held {r['held']}, row lock in tx {r['tx_lock']}, save waiting on the lock {r['save_waiting']} "
+                f"(seen +{round(r['seen_at'] - r['go_at'], 2)} s after go); save POST "
+                f"+{round(save['t0'] - r['hold_at'], 2)} s after the hold, returned "
+                f"+{round(save['t1'] - r['released_at'], 2)} s after the release")
+
+
 row("accept-entry", "§1.7.4 a sign-in that lands on GE's terms: needs_terms with an Accept challenge",
-    lambda: S("E0.wipe")["running_during_wipe"] is False and S("E1.p1")["password_posts"] > S("E1.p1")["before"]
-    and S("E1.terms.done")["ok"],
-    lambda: f"wipe {S('E0.wipe')}; card {S('E1.terms.done')['last'].get('text', '')[:90]!r}")
-row("accept-savefirst", "§1.7.4 save before the tap: stale, no terms POST; the new password signs in after the gap",
-    lambda: S("E2.tap")["outcome"] == "stale" and not fake_terms("E2.fake")
-    and S("E2.p2")["password_posts"] > S("E2.p2")["before"] and S("E2.terms.done")["ok"],
-    lambda: f"tap {S('E2.tap')['outcome']}, terms POSTs {len(fake_terms('E2.fake'))}")
+    lambda: S("E0.wipe")["running_during_wipe"] is False and S("E0.p")["password_posts"] > S("E0.p")["before"]
+    and S("E0.terms.done")["ok"],
+    lambda: f"wipe {S('E0.wipe')}; card {S('E0.terms.done')['last'].get('text', '')[:90]!r}")
+row("accept-savefirst", "§1.7.4 save (new password) before the tap: stale, no terms POST; the new password signs in "
+    "after the gap",
+    lambda: S("E1.tap")["outcome"] == "stale" and not fake_terms("E1.fake")
+    and S("E1.p")["password_posts"] > S("E1.p")["before"] and S("E1.terms.done")["ok"],
+    lambda: f"tap {S('E1.tap')['outcome']}, terms POSTs {len(fake_terms('E1.fake'))}")
+row("accept-stalled", "§1.7.4/#592 Accept while the worker is stalled (exact D frozen past the hub's timeout): "
+    "no_answer; nothing goes to GE after it thaws; a new challenge",
+    lambda: S("E2.tap")["outcome"] == "no_answer" and not fake_terms("E2.fake") and S("E2.terms.done")["ok"]
+    and S("E3.race")["held"],
+    lambda: f"tap {S('E2.tap')['outcome']} after {S('E2.tap')['secs']} s; terms POSTs after the thaw "
+            f"{len(fake_terms('E2.fake'))}; card redrawn with a challenge {S('E2.terms.done')['ok']} (E3 taps it)")
 
 
-def e3_order():
-    tp = fake_terms("E3.fake")
-    save = S("E3.save")
-    return len(tp) == 1 and save["t1"] > tp[0]["at"] and S("E3.tap")["outcome"] in ("accepted", "finishing")
+def e_tapfirst(L):
+    tp, save = fake_terms(f"{L}.fake"), S(f"{L}.save")
+    return (race(L)[0] and S(f"{L}.tap")["outcome"] in ("accepted", "finishing") and len(tp) == 1
+            and tp[0]["at"] < save["t1"])
 
 
-row("accept-tapfirst", "§1.7.4 tap before a same-value save: one terms POST, Accept done, the save committed after "
-    "it; signed in with no further password sign-in",
-    lambda: e3_order() and S("E3.ok.done")["ok"] and S("E3.p3")["password_posts"] == S("E3.p3")["before"],
-    lambda: f"tap {S('E3.tap')['outcome']} ({S('E3.tap')['secs']} s), terms POSTs {len(fake_terms('E3.fake'))}, "
-            f"save done +{round(S('E3.save')['t1'] - fake_terms('E3.fake')[0]['at'], 2)} s after the POST; "
-            f"card {S('E3.ok.done')['last'].get('state')}; password POSTs {S('E3.p3')}")
-
+row("accept-tapfirst-newpw", "§1.7.4 tap before a save with a new password, the two overlapping: one terms POST, "
+    "Accept done; the save committed after it; the new password signs in after the gap; needs_terms again",
+    lambda: e_tapfirst("E3") and S("E3.p")["password_posts"] > S("E3.p")["before"] and S("E3.terms.done")["ok"],
+    lambda: f"tap {S('E3.tap')['outcome']}; terms POSTs {len(fake_terms('E3.fake'))}; {race('E3')[1]}; "
+            f"password POSTs {S('E3.p')}")
+row("accept-tapfirst-same", "§1.7.4 tap before a same-value save, the two overlapping: one terms POST, Accept done, "
+    "the save after it; signed in with no further password sign-in",
+    lambda: e_tapfirst("E4") and S("E4.ok.done")["ok"] and S("E4.p")["password_posts"] == S("E4.p")["before"],
+    lambda: f"tap {S('E4.tap')['outcome']}; terms POSTs {len(fake_terms('E4.fake'))}; {race('E4')[1]}; "
+            f"card {S('E4.ok.done')['last'].get('state')}; password POSTs {S('E4.p')}")
 
 SIGNIN_TITLE = "Can't sign in to SmartHQ"
 
@@ -206,7 +273,7 @@ def pushes(label, prefix):
 
 TERMS_BODY, SIGNED_OUT_BODY = "GE wants its updated terms", "The hub is signed out of SmartHQ"
 row("accept-pushes", "§1.7.4/§1.3 one sign-in push per state entry not caused by a tap: needs_terms at E0 (install), "
-    "E1 and E2 (each new password); none for taps (E3); each push sent once (no retry); tap audit carries the "
+    "E1 and E3 (each new password); none for taps (E1-E4); each push sent once (no retry); tap audit carries the "
     "admin, no challenge",
     lambda: len(pushes("E.ntfy", TERMS_BODY)[0]) == 3 == len(pushes("E.ntfy", "")[1])
     and ops("E.ops", "notify.phone:ok") == 3 and not any(n["click"] for n in S("E.ntfy"))
@@ -243,16 +310,24 @@ row("mfa-savefirst", "§1.8.6 save (new password) before the Send tap: stale, no
 
 def f5_ok():
     calls = ge_calls("F5.fake")
+    save = S("F5.save")
     b = [e for e in S("F5.fake") if e["what"].endswith("sendtotp/process")]
-    return (S("F5.tap")["outcome"] == "sent" and calls.count("password_post callback=ok") == 1
+    after = [e["what"] for e in S("F5.fake_all") if e["at"] > save["t1"] and e["what"] in ge_calls("F5.fake_all")]
+    return (race("F5")[0] and S("F5.tap")["outcome"] == "sent" and calls.count("password_post callback=ok") == 1
             and calls.count("GET /account/active/security/verify/options") == 1
             and calls.count("POST /account/active/security/verify/sendtotp") == 1 and len(b) == 1
-            and S("F5.save")["t1"] > b[0]["at"] and S("F5.code.done")["ok"])
+            and b[0]["at"] < save["t1"] and S("F5.p")["password_posts"] == S("F5.p")["before"] and not after
+            and S("F5.after")["state"] == "starting")
 
 
-row("mfa-tapfirst", "§1.8.6 Send tapped before a same-value save: one password sign-in, chooser, A, B; the save "
-    "after it; code stage",
-    f5_ok, lambda: f"tap {S('F5.tap')['outcome']}; GE calls {ge_calls('F5.fake')}")
+row("mfa-tapfirst", "§1.8.6 Send tapped before a save with a new password, the two overlapping: one password "
+    "sign-in, chooser, A, B before the save returns; then nothing more from the old password; the new one waits for "
+    "the daily limit (no password POST), then signs in to MFA by itself (no push) and reaches the code stage",
+    lambda: f5_ok() and S("F5.aged")["running"] is False and S("F5.p2")["password_posts"] > S("F5.p2")["before"]
+    and S("F5.mfa.done")["ok"] and S("F5b.tap")["outcome"] == "sent" and S("F5.code.done")["ok"],
+    lambda: f"tap {S('F5.tap')['outcome']}; GE calls {ge_calls('F5.fake')}; {race('F5')[1]}; password POSTs in "
+            f"60 s after {S('F5.p')}; card after {S('F5.after')['state']}; next day {S('F5.p2')}, "
+            f"Send {S('F5b.tap')['outcome']}")
 row("mfa-stalledverify", "§1.8.6 Verify stalled past the hub's timeout: no_answer; no verify POST afterwards",
     lambda: S("F6.tap")["outcome"] == "no_answer" and not ge_calls("F6.fake") and S("F6.code.done")["ok"],
     lambda: f"tap {S('F6.tap')['outcome']} after {S('F6.tap')['secs']} s; GE calls {ge_calls('F6.fake')}")

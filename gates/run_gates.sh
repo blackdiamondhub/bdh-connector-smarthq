@@ -37,15 +37,34 @@ TOOLS_IMAGE=${TOOLS_IMAGE:-smarthq-gates-tools:local}
 case "$CANDIDATE" in *@sha256:*) CAND_DIGEST=${CANDIDATE##*@} ;; *) CAND_DIGEST= ;; esac
 SUP_REF=${SUP_REF:-origin/main}
 HUB_REF=${HUB_REF:-origin/main}
+case "$MODE" in
+    dry|recorded) ;;
+    *) echo "unknown MODE=$MODE (dry or recorded); nothing was started" >&2; exit 2 ;;
+esac
 if [ "$MODE" = recorded ] && [ -z "$CAND_DIGEST" ]; then
     echo "MODE=recorded needs CANDIDATE=<repo>@sha256:<digest> (the catalog's exact bytes), not $CANDIDATE" >&2
     exit 2
 fi
 if [ "$MODE" = recorded ]; then
     SPEED=${SPEED:-1}; BROKER_STOP_S=${BROKER_STOP_S:-300}; DURATION_S=${DURATION_S:-7500}; EXPIRES_S=${EXPIRES_S:-1500}
+    # The recorded run is the plan's: real-time replay, a broker outage of at least 300 s across the finish.
+    if [ "$SPEED" != 1 ] || [ "$BROKER_STOP_S" -lt 300 ] || [ "$DURATION_S" -lt 7200 ]; then
+        echo "MODE=recorded needs SPEED=1, BROKER_STOP_S>=300 and DURATION_S>=7200 (got $SPEED, $BROKER_STOP_S, $DURATION_S)" >&2
+        exit 2
+    fi
 else
     SPEED=${SPEED:-4}; BROKER_STOP_S=${BROKER_STOP_S:-60}; DURATION_S=${DURATION_S:-0}; EXPIRES_S=${EXPIRES_S:-420}
 fi
+# One run per host, from before the preflight until after cleanup: fd 9 holds the lock for this shell's whole
+# life (the EXIT trap included); children that outlive a step (the stack's catalog server) get it closed.
+GATE_LOCK=${GATE_LOCK:-/tmp/bdh-smarthq-gates.lock}
+exec 9>"$GATE_LOCK"
+if ! flock -n 9; then
+    echo "REFUSING: another gate run holds $GATE_LOCK (pid $(cat "$GATE_LOCK.pid" 2>/dev/null || echo ?)); nothing was started or removed" >&2
+    exit 3
+fi
+echo $$ > "$GATE_LOCK.pid"
+export GATE_LOCK GATE_LOCK_HELD=1
 GE_NET=bdh-gate-ge GE_SUBNET=11.213.79.0/24 GE_IP=11.213.79.10 CTL=http://127.0.0.1:18080
 CA_VOL=bdh-gate-test-ca APP=smarthq APPC=bdh-app-smarthq
 RUN_ID=gate-$(date +%Y%m%d%H%M%S)-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -57,6 +76,8 @@ exec > >(tee "$run/gate.log") 2>&1
 t0=$(date +%s)
 echo "$t0" > "$run/t0.txt"
 echo "$MODE" > "$run/mode.txt"
+python3 -c "import json,sys; print(json.dumps(dict(mode=sys.argv[1], speed=float(sys.argv[2]), broker_stop_s=int(sys.argv[3]), duration_s=int(sys.argv[4]), candidate=sys.argv[5])))" \
+    "$MODE" "$SPEED" "$BROKER_STOP_S" "$DURATION_S" "$CANDIDATE" > "$run/params.json"
 ts() { echo "[$(TZ=America/Los_Angeles date +%H:%M:%S) +$(( $(date +%s) - t0 ))s] $*"; }
 ctl() { curl -fsS -X "${2:-POST}" "$CTL$1"; echo; }
 stat() { curl -fsS "$CTL/stats" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d$1)"; }
@@ -95,8 +116,9 @@ cleanup() {
     if [ "${KEEP_STACK:-0}" = 1 ]; then
         ts "KEEP_STACK=1: leaving run $RUN_ID up; remove it with gates/cleanup.sh $RUN_ID"
     else
-        bash "$here/cleanup.sh" "$RUN_ID" "$catalog_pid" 2>&1 | sed 's/^/   cleanup: /' || true
+        bash "$here/cleanup.sh" "$RUN_ID" "$catalog_pid" 9>&- 2>&1 | sed 's/^/   cleanup: /' || true
     fi
+    rm -f "$GATE_LOCK.pid"
     exit $rc
 }
 trap cleanup EXIT
@@ -176,7 +198,7 @@ ts "== stack (hub $hub_sha + $sup_image + candidate), via the hub's run_stack.sh
 python3 "$here/patch_stack.py" "$m4/hub"
 install_start=$(date +%s)
 ( cd "$m4/hub" && BDH_SDK="$m4/sdk" SUPERVISOR_IMAGE="$sup_image" EXTRA_APP_DIR="$extra" \
-    GATE_SUPERVISOR_ENV="-e BDH_GATE_TEST_CA=1 -e BDH_GATE_RUN_ID=$RUN_ID" bash tests/e2e/run_stack_gate.sh ) > "$run/stack.log" 2>&1 \
+    GATE_SUPERVISOR_ENV="-e BDH_GATE_TEST_CA=1 -e BDH_GATE_RUN_ID=$RUN_ID" bash tests/e2e/run_stack_gate.sh 9>&- ) > "$run/stack.log" 2>&1 \
     || { tail -40 "$run/stack.log"; ts "STACK FAILED"; exit 1; }
 grep -E "^(smarthq|e2e_probe) |installed|on port|auto-update on" "$run/stack.log" | sed 's/^/   /'
 started=$(docker inspect -f '{{.State.StartedAt}}' "$APPC")
@@ -286,5 +308,10 @@ if [ "${HUB_STAGE:-1}" = 1 ]; then
     set -e -o pipefail
     docker logs "$APPC" > "$run/hub/app.log" 2>&1 || true   # the main stage's app.log stays as it was
 fi
-python3 "$here/summarize.py" "$run" | tee "$run/summary.txt"
-ts "== log dir $run"
+set +e
+python3 "$here/summarize.py" "$run" > "$run/summary.txt"
+src=$?
+set -e
+cat "$run/summary.txt"
+ts "== log dir $run; summarize exit $src"
+exit "$src"   # non-zero when any gate fails or evidence is missing

@@ -9,8 +9,9 @@ Everything runs on the exact image under test (by digest for D); nothing is impo
 | app mode (`app_mode.sh`) | the app-mode replay inside the candidate container |
 | hub stage A | G-admit through the stack: an undeclared sensor value is rejected by the real broker; an event on an unbound machine sends no report and no push |
 | hub stages B-C | §3.3 freshness matrix (asleep, list offline, running and silent, removed) and the vendor outage |
-| hub stage D | §4.4 connector crash/handoff (before and after commit, broker down, disconnect, new binding) |
-| hub stages E-F | §1.7.4 Accept and §1.8.6 MFA lifetimes, with MFA enabled in the fake GE |
+| hub stage D | §4.4 connector crash/handoff (before and after commit, broker down, disconnect, new binding); D3/D4 show the held pop-up row in `/data` before the disconnect |
+| hub stage G | §4.4 the hub accepts and the connector dies before recording it: pop-up (in_flight = shown), phone deduped by the hub, phone across a hub restart (one duplicate) |
+| hub stages E-F | §1.7.4 Accept and §1.8.6 MFA lifetimes, with MFA enabled in the fake GE: stalled Accept/Send/Verify, save-first, and tap-first races where the save provably overlaps the held tap (new password and same value) |
 
 This directory is **not** part of the connector:
 - `pyproject.toml` packages only `smarthq*` (`gates*` is excluded) and `MANIFEST.in` prunes it.
@@ -21,7 +22,7 @@ This directory is **not** part of the connector:
 On builder.mi, from a checkout of this repo:
 
 ```sh
-# Dry run on a local candidate image (about 18 min): replay x4, broker stopped for 60 s across the finish.
+# Dry run on a local candidate image: replay x4, broker stopped for 60 s across the finish.
 MODE=dry CANDIDATE=smarthq-m4:candidate CAND_DIR=<release dir> bash gates/run_gates.sh
 
 # Run on the catalog's digest D. Pulled by digest; the app container must run exactly that image.
@@ -30,9 +31,15 @@ MODE=dry      CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
 MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir> bash gates/run_gates.sh
 ```
 
+- `MODE` must be `dry` or `recorded`; anything else exits 2.
 - `MODE=recorded` runs the replay x1, stops the broker for 300 s and lasts at least 2 h. The memory cap is
-  decided from its `mem-band` line. It refuses to start (exit 2) without a `@sha256:` digest ref.
-- A dry run takes about 2 h including app mode and the hub stage. `APP_MODE=0` / `HUB_STAGE=0` skip them;
+  decided from its `mem-band` line. It refuses to start (exit 2) without a `@sha256:` digest ref, or with
+  `SPEED` other than 1, `BROKER_STOP_S` under 300 or `DURATION_S` under 7200.
+- One run per host: `run_gates.sh` takes `flock` on `GATE_LOCK` (default `/tmp/bdh-smarthq-gates.lock`) before the
+  preflight and holds it through cleanup. A second run exits 3 and touches nothing. A standalone
+  `cleanup.sh` also needs the lock (exit 3 while a run holds it).
+- `run_gates.sh` exits with `summarize.py`'s status: 0 only for `RESULT PASS`, 1 for any FAIL, 2 for a bad mode.
+- A dry run takes about 2.5 h including app mode and the hub stage. `APP_MODE=0` / `HUB_STAGE=0` skip them;
   `KEEP_STACK=1` leaves the stack up for debugging.
 - `summarize.py <run dir>` can be re-run on any run's artifacts.
 - Run it under `nohup`.
@@ -56,8 +63,20 @@ MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
   queues one refresh 400, and the app starts again. Wiping the store makes a new salt, which changes the
   credential MAC and the vault record name, so the connector would do a first sign-in (no push by design).
 - **The password budget.** The plan allows 3 password sign-ins per hub per rolling 24 h. E uses all three
-  (install, two new passwords), so E3's tap-first save is a same-value save, and F0, with the app stopped,
-  moves the stored password debits back a day (`age_passwords`) to stand in for the next day.
+  (install, then X at E1 and Y at E3), so E4's tap-first save is a same-value save. F0, with the app stopped,
+  moves the stored password debits back a day (`age_passwords`) to stand in for the next day. F uses three
+  (the revoked token, X at F4, F5's own Send), so F5's new password W is held by the daily limit; F5 ages the
+  debits again and W then signs in by itself.
+- **Held races (E3, E4, F5).** `held_race` pauses the app, starts the tap with a hook that writes a file
+  when the hub calls the app (install row locked, request in flight), and loads the Settings form. Only when
+  both are ready does the save POST start; the harness then sees it waiting on the row lock in
+  `pg_stat_activity` and releases the app. `hubeval` checks the order hold < go <= save POST < tap returned <
+  save returned.
+- **Stalled worker (E2, F2, F6).** D has no stall hook, so the whole app container is paused past the hub's
+  timeout; `secrets_set` stalls and spoken delivery are proven in app mode (ruling on #592).
+- **Network faults (D3/D4, G).** `net.Dockerfile` builds a local iptables helper that joins the app's network
+  namespace: `broker_block` resets every connection to the broker (the hub never sees it); `lose_reply <op>`
+  lets the request through and drops the broker's reply. The rules die with the app's namespace.
 - Sign-in pushes are told apart from the hub's own pushes (an appliance with no fresh readings) by their title.
 - The running-and-silent row (§3.3) is bounded at the moment the silence is lifted (`B.unsilence`).
 
@@ -81,7 +100,13 @@ MODE=recorded CANDIDATE=ghcr.io/blackdiamondhub/<image>@sha256:<D> CAND_DIR=<dir
 - G-egress: every report row is an allowlisted GE host on 443, the gateway log runs from boot, and it
   has no refused CONNECT and no attempt at the foreign callback host.
 - audit and app log: missing or empty fails.
-- Dry mode also needs app mode (rc 0) and the hub stage (all rows PASS).
+- G-outage (recorded): the replay speed is 1.0 in the fake's stats, the gate log and `params.json`; the broker
+  outage observed in the log is at least 300 s; and the finish falls inside it.
+- An unknown mode is a FAIL line and exit 2.
+- Dry mode also needs app mode (rc 0) and the hub stage (all 30 rows PASS).
+- `selftest.py --dry <run> --recorded <run>` mutates copies of real runs (one broken piece of evidence each,
+  including a FAIL end spec, x4 replay or a 60 s stop in recorded mode, and a bad mode) and checks both the
+  summary line and a non-zero exit; it also checks the run_gates/cleanup refusals (exit 2/3, no run dir).
 
 ## The supervisor overlay (gate-test image)
 
@@ -121,7 +146,7 @@ bdh-supervisor locally with this overlay as `bdh-supervisor:gate-test-<sha>`. Th
   are unchanged. The full source is in `patch_supervisor.py`, and each run saves its applied diff as
   `supervisor-overlay.diff`.
 
-**Never push the gate-test supervisor image** or the `smarthq-gates-tools` helper image anywhere: not
+**Never push the gate-test supervisor image** or the `smarthq-gates-tools` / `smarthq-gates-net` helper images anywhere: not
 GHCR, not any other registry. They exist only on builder.mi.
 
 ## Files
@@ -136,9 +161,11 @@ GHCR, not any other registry. They exist only on builder.mi.
 | `mkcerts.py` | The fake GE's test CA and certificate |
 | `admit.py` | Hub-side phases: credentials, admission, Listen, egress, audit |
 | `app_mode.sh` | The app-mode replay inside the candidate container |
-| `hub_stage.sh`, `hubmode.py` | Hub stages A-F (raw steps in `hub/steps.txt`) |
+| `hub_stage.sh`, `hubmode.py` | Hub stages A-G (raw steps in `hub/steps.txt`) |
 | `hubeval.py` | Turns `hub/steps.txt` into PASS/FAIL rows (`hub/summary.txt`) |
 | `cleanup.sh` | Label-scoped cleanup of one run |
+| `selftest.py` | Mutation tests of the summarizer's verdicts and exit codes, and the refusals |
+| `net.Dockerfile` | Local iptables helper for the network faults (never pushed) |
 | `specdiff.py` | G-spec |
 | `summarize.py` | `summary.txt`, including the `mem-band` line and the final `RESULT` |
 | `tools.Dockerfile` | Helper image for the fake GE and certs |

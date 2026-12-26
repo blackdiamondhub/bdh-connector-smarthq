@@ -11,14 +11,18 @@ run = pathlib.Path(sys.argv[1])
 MB = 2 ** 20
 MEMORY_MB = 128
 MODE = (run / "mode.txt").read_text().strip() if (run / "mode.txt").exists() else run.name.rsplit("-", 1)[-1]
+MODES = ("dry", "recorded")
+RECORDED_OUTAGE_S = 300   # plan §5.3 Recorded: the broker down for >= 5 min across the finish, replay x1
 RECORDED_SPAN_S = 2 * 3600
-HUB_ROWS = 25   # hubeval.py's PASS/FAIL rows (admit 2, fresh 5, crash 4, accept 4, mfa 10): all present and PASS
+HUB_ROWS = 30   # hubeval.py's PASS/FAIL rows (admit 2, fresh 5, crash 7, accept 6, mfa 10): all present and PASS
 try:  # the manifest's limit when the run dir has it
     _m = json.loads((run / "extra" / "bdh-app.json").read_text())
     MEMORY_MB = int(_m.get("memory_mb") or (_m.get("manifest") or {}).get("memory_mb") or MEMORY_MB)
 except (OSError, ValueError, TypeError):
     pass
 lines = []
+if MODE not in MODES:
+    lines.append(f"{'mode':<10} FAIL  unknown mode {MODE!r} (dry or recorded): no gate is judged")
 
 
 def t0_epoch():
@@ -173,15 +177,38 @@ back = gate_log_at(r"^ok: hub back")
 stopped = gate_log_at(r"^stopping the hub")
 
 
+def hms(epoch):
+    return f"{datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc):%H:%M:%S}Z" if epoch else "not observed"
+
+
 def at(iso):
     return datetime.datetime.fromisoformat(iso).timestamp()
 
 
+# Recorded mode is the plan's run only: replay x1 (the fake's own speed and the run's header agree) and an
+# observed broker outage of >= 300 s (gate.log, stop to back) with the replay's finish (0x2000=04) inside it.
+params = json.loads((run / "params.json").read_text()) if (run / "params.json").exists() else {}
+_hdr = re.search(r"mode (\w+) \(speed x([\d.]+), broker stop (\d+)s",
+                 (run / "gate.log").read_text(errors="replace") if (run / "gate.log").exists() else "")
+finish_ev = [e["at"] for e in stats.get("events") or [] if re.match(r"delta t=\S+ \S+ 0x2000=04\b", e["what"])]
+outage = (back - stopped) if back and stopped else None
+_speeds = {stats.get("speed"), float(_hdr.group(2)) if _hdr else None}
+if "speed" in params:
+    _speeds.add(params["speed"])
+outage_detail = (f"replay speed fake {stats.get('speed')}, header {_hdr and _hdr.group(2)}, params {params.get('speed')}; "
+                 f"broker down {outage} s observed (stopped {stopped}, back {back}); finish (0x2000=04) at "
+                 f"{finish_ev or 'none'}")
+if MODE == "recorded":
+    gate("G-outage", _speeds == {1.0} and outage is not None and outage >= RECORDED_OUTAGE_S
+         and len(finish_ev) == 1 and stopped <= finish_ev[0] <= back,
+         outage_detail + f" (needs x1, >= {RECORDED_OUTAGE_S} s, the finish inside the outage)")
+else:
+    gate("G-outage", None if outage is not None and finish_ev and stopped <= finish_ev[0] <= back else False,
+         outage_detail + " (dry: the finish must fall inside the outage)")
 pushes = [(c, ok) for c, op, ok in entries if op == "alerts.push"]
 after_ok = [c for c, ok in pushes if ok and back and at(c) >= back - 1]
 gate("G-finish", back is not None and len(after_ok) == 1 and len(pushes) == 1,
-     f"hub stopped {stopped and datetime.datetime.fromtimestamp(stopped, datetime.timezone.utc):%H:%M:%S}Z, back "
-     f"{back and datetime.datetime.fromtimestamp(back, datetime.timezone.utc):%H:%M:%S}Z; alerts.push entries "
+     f"hub stopped {hms(stopped)}, back {hms(back)}; alerts.push entries "
      f"{pushes or 'none'} (needs exactly one, allowed, after the hub is back); app log: "
      f"{[l for l in app_log.splitlines() if 'queue entry' in l or 'finish' in l][:4]}")
 
@@ -213,8 +240,9 @@ if MODE == "dry":
          f"{sum(' PASS ' in l for l in rows_h)}/{HUB_ROWS} PASS, {sum(' FAIL ' in l for l in rows_h)} FAIL (hub/summary.txt)"
          if rows_h else "missing hub/summary.txt")
     lines.extend("  " + l for l in rows_h)
-else:
+elif MODE == "recorded":
     gate("app/hub", None, f"not part of mode {MODE} (dry runs carry them)")
 print("\n".join(lines))
 fails = [m.group(1) for m in (re.match(r"(\S+)\s+FAIL\s", l) for l in lines) if m]
 print(f"RESULT {'PASS' if not fails else 'FAIL'} (mode {MODE}; {len(fails)} failed: {fails})")
+sys.exit(2 if MODE not in MODES else 1 if fails else 0)
