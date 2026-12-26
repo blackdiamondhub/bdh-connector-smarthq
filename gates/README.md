@@ -6,7 +6,7 @@ Everything runs on the exact image under test (by digest for D); nothing is impo
 | Stage | Covers |
 |---|---|
 | main (`run_gates.sh`) | memory and pids, read-only filesystem, start, egress, admission, spec, the finish across a broker stop, secrets in logs |
-| app mode (`app_mode.sh`) | the app-mode replay inside the candidate container |
+| app mode (`app_mode.sh`) | the app-mode replay inside the candidate container: the packaged suite in one process, hardened (no network, read-only, uid 10001, no caps, pids 128) with a 256m test-sandbox memory limit. That limit is not the product cap: the suite's one-process high-water mark (183 MiB on 0.1.0b2) is above 128m, and the product's memory is gated by G-cap and G-mem on the real stack (ruling on #592) |
 | hub stage A | G-admit through the stack: an undeclared sensor value is rejected by the real broker; an event on an unbound machine sends no report and no push |
 | hub stages B-C | §3.3 freshness matrix (asleep, list offline, running and silent, removed) and the vendor outage |
 | hub stage D | §4.4 connector crash/handoff (before and after commit, broker down, disconnect, new binding); D3/D4 identify the injected finish's pop-up row in `/data` (its key, the old binding_gen, created after the finish) before the disconnect, then show that exact row dropped, never sent, with no `alerts.push` call at all |
