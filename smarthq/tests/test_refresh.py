@@ -404,6 +404,13 @@ class GateTests(RefreshBase):
         self.assertIsNone(a.retry_task)
         self.forget_passwords()
         pw = self.fake.count("/oauth2/g_authenticate")
+        # The given-up rotated token's last write may still land for WRITE_FENCE_S: no password sign-in until
+        # then, a tapped one included (review r14 item 1). Send says busy until the fence ends.
+        res = await self.tap(a, "mfa_send")
+        self.assertEqual(res.outcome, "busy")
+        self.assertEqual(res.retry_at, a.acct.get("write_fence"))
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw, "no sign-in inside the fence")
+        self.after_fence()
         await self.tap(a, "mfa_send")
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), pw + 1, "Send signs in again")
         self.assertEqual(len(self.pushes), 2)
@@ -448,6 +455,142 @@ class GateTests(RefreshBase):
         self.assertEqual(b.token, "RT-SECRET-2")
         self.assertEqual([p[0] for p in self.pushes], ["save_lost"])
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
+
+    async def rotation_in_flight_then_restart(self, past_fence=False):
+        """Signed in at rev R; the rotated token's write (R+1) failed in transit, so it may still land; the
+        process dies and a new one starts on the same store and vault (which holds R)."""
+        a = await self.signed_in()
+        await self.unsaved(a)
+        r, name, mac = a.acct.get("rev"), a.record_name, a.cred_mac
+        self.assertEqual(a.acct.get("write_fence_rev"), r + 1, "the fence holds the revision it covers")
+        self.assertEqual(self.vault.revs[name], r)
+        await a.close()
+        self.vault.fail_writes = 0
+        if past_fence:
+            self.after_fence()
+        self.forget_passwords()
+        self.n, self.pw, self.ntok = self.ge_requests(), self.fake.count("/oauth2/g_authenticate"), len(self.tokens)
+        b = self.account()
+        await b.start()
+        return b, r, name, mac
+
+    def land(self, name, mac, rev, token="RT-SECRET-2"):
+        """The write that was in flight commits now."""
+        self.vault.data[name] = json.dumps({"cred_mac": mac, "refresh_token": token, "saved_at": 1})
+        self.vault.revs[name] = rev
+
+    async def test_a_restart_on_an_older_token_inside_the_write_fence_waits_for_the_newer_write(self):
+        # Review r14 item 1: a restart reads R while the write of R+1 is unresolved. R is not used (GE has
+        # retired it), so no grant and no password sign-in; the poll waits; R+1 lands and the account resumes on
+        # it with no GE request at all.
+        b, r, name, mac = await self.rotation_in_flight_then_restart()
+        self.assertIsNone(b.token, "the older token isn't activated inside the fence")
+        self.assertEqual(len(self.tokens), self.ntok, "nothing handed to the client")
+        await b.poll()
+        await b.poll()
+        self.assertIsNone(b.token)
+        self.assertEqual(self.ge_requests(), self.n, "no GE request while the newer write may still land")
+        self.land(name, mac, r + 1)
+        await b.poll()
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", ""))
+        self.assertEqual(b.token, "RT-SECRET-2")
+        self.assertEqual(self.tokens[-1], "RT-SECRET-2")
+        self.assertEqual(b.acct.get("rev"), r + 1)
+        self.assertEqual(self.ge_requests(), self.n)
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw, "no password sign-in")
+        self.assertEqual(self.pushes, [], "no push")
+
+    async def test_a_refused_token_inside_the_write_fence_reads_the_vault_before_any_password_sign_in(self):
+        # Review r14 item 1: GE refuses the refresh (invalid_grant) while a newer token's write is unsettled.
+        # Inside the fence nothing signs in; the vault is read again, and the newer token, once it lands, is used.
+        b, r, name, mac = await self.rotation_in_flight_then_restart()
+        b.token, b.retry_resume = "RT-SECRET-1", None  # as if b had run on R (an older build, or before this fix)
+        await b.revoked()
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw, "no password sign-in in the fence")
+        self.assertEqual(b.state(), "starting")
+        await b.poll()
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
+        self.land(name, mac, r + 1)
+        await b.poll()
+        self.assertEqual((b.state(), b.token), ("ok", "RT-SECRET-2"))
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw, "resumed from the vault")
+        self.assertEqual(self.pushes, [])
+
+    async def test_a_refused_token_reads_the_vault_after_the_fence_before_signing_in(self):
+        # Review r14 item 1: the newer write lands late, inside the fence but after the last poll that ran in it.
+        # The first thing after the fence is a vault read, which finds it: no password sign-in at all.
+        b, r, name, mac = await self.rotation_in_flight_then_restart()
+        b.token, b.retry_resume = "RT-SECRET-1", None  # as if b had run on R
+        await b.revoked()
+        await b.poll()
+        self.land(name, mac, r + 1)
+        self.after_fence()
+        await b.poll()
+        self.assertEqual((b.state(), b.token), ("ok", "RT-SECRET-2"))
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw, "the vault, not the password")
+        self.assertEqual(self.pushes, [])
+
+    async def test_a_refused_token_whose_newer_write_never_lands_signs_in_once_after_the_fence(self):
+        # Review r14 item 1, the other end: the newer write never lands. After the fence one vault read settles
+        # it and the connector signs in with the password once (signed_out: no code is needed here).
+        b, r, name, mac = await self.rotation_in_flight_then_restart()
+        b.token, b.retry_resume = "RT-SECRET-1", None
+        await b.revoked()
+        await b.poll()
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw)
+        self.after_fence()
+        await b.poll()
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw + 1, "one password sign-in")
+        self.assertEqual(b.state(), "ok")
+        self.assertEqual(b.acct.get("rev"), r + 1)
+        await b.poll()
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw + 1)
+
+    async def test_a_write_that_commits_after_the_fence_costs_one_sign_in_and_nothing_sticks(self):
+        # Review r14 item 2, the accepted beta risk (#592 ruling 8080911406, hub #595): the write of R+1 commits
+        # after its 120 s fence. The restart past the fence reads R and runs on it; GE refuses R; the late R+1
+        # is there by then, but nothing says it is newer than what the account knows, so: one extra password
+        # sign-in, whose own write goes past the late one (R+2). Ok at the end, nothing pending or stuck.
+        b, r, name, mac = await self.rotation_in_flight_then_restart(past_fence=True)
+        self.assertEqual((b.state(), b.token), ("ok", "RT-SECRET-1"), "R is used once the fence has passed")
+        self.assertEqual(b.acct.get("write_fence_rev"), 0, "the post-fence read settled the fence")
+        self.land(name, mac, r + 1)                   # the late commit
+        await b.revoked()                             # GE: invalid_grant for R
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw + 1, "one extra password sign-in")
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.last_error), ("ok", ""))
+        self.assertEqual(b.acct.get("rev"), r + 2, "its write went past the late one")
+        self.assertEqual(self.vault.revs[name], r + 2)
+        self.assertIsNone(b.retry_resume)
+        self.assertFalse(b.retry_auto)
+        self.assertIsNone(self.store.data.get("pending"))
+        await b.poll()
+        await b.poll()
+        self.assertEqual(self.fake.count("/oauth2/g_authenticate"), self.pw + 1, "and no more")
+        self.assertEqual(b.state(), "ok")
+
+    async def test_a_save_lost_restart_waits_for_a_newer_write_in_its_fence(self):
+        # Review r14 item 1 at save_lost: the vault holds a token newer than lost_rev, but a still newer write is
+        # unresolved (white-box: its fenced revision). The restart doesn't activate the older one; it resumes on
+        # the newer one once it lands, with no GE request.
+        a, _ = await self.lost()
+        lost_rev, name, mac = a.acct.get("lost_rev"), a.record_name, a.cred_mac
+        a._set(write_fence_rev=lost_rev + 2, write_fence=self.wall() + 120)
+        await a.close()
+        self.vault.fail_writes = 0
+        self.land(name, mac, lost_rev + 1, token="RT-SECRET-2")
+        n, ntok = self.ge_requests(), len(self.tokens)
+        b = self.account()
+        await b.start()
+        self.assertNotEqual(b.state(), "ok", "lost_rev + 1 isn't final while lost_rev + 2 may land")
+        self.assertIsNone(b.token)
+        self.assertEqual(len(self.tokens), ntok)
+        self.land(name, mac, lost_rev + 2, token="RT-SECRET-3")
+        await b.poll()
+        st = b.account_state("c1")
+        self.assertEqual((st.state, st.last_error, b.token), ("ok", "", "RT-SECRET-3"))
+        self.assertEqual(self.ge_requests(), n)
 
     async def test_a_restart_after_the_writer_committed_but_before_recovery_resumes_ok(self):
         # Review r5 item 1: the rotated token is written while save_lost is still on record (recovery hasn't

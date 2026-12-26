@@ -1269,6 +1269,37 @@ class FinishTests(Base):
         self.assertEqual(self.ge_requests(), n)
         self.assertEqual(self.pushes, [])
 
+    async def test_a_marker_whose_write_landed_waits_for_a_newer_write_in_its_fence(self):
+        # Review r14 item 1 at the marker: the marked write (rev 1) landed, but a newer token write (rev 2, e.g.
+        # a rotation run while the save was lost) was sent and is unresolved when the process dies. Recovery
+        # doesn't activate rev 1 inside the fence; it resumes on rev 2 once it lands, with no GE request.
+        a = await self.mfa_ready()
+        await self.tap(a, "mfa_send")
+        self.vault.fail_writes = 99
+        await self.tap(a, "mfa_verify", code=fg.GOOD)
+        await asyncio.sleep(0.2)
+        marker = self.store.data["pending"]
+        a.finish_task.cancel()
+        a._set(write_fence_rev=2)                     # the newer write, sent inside the fence (white-box)
+        self.vault.fail_writes = 0
+        self.vault.data[marker["name"]] = json.dumps({"cred_mac": a.cred_mac, "refresh_token": "RT-SECRET-1",
+                                                      "saved_at": 1})
+        self.vault.revs[marker["name"]] = 1
+        n, ntok = self.ge_requests(), len(self.tokens)
+        b = self.account()
+        await b.start()
+        self.assertNotEqual(b.state(), "ok", "rev 1 isn't final while rev 2 may land")
+        self.assertIsNone(b.token)
+        self.assertEqual(len(self.tokens), ntok)
+        self.vault.data[marker["name"]] = json.dumps({"cred_mac": a.cred_mac, "refresh_token": "RT-SECRET-2",
+                                                      "saved_at": 2})
+        self.vault.revs[marker["name"]] = 2
+        await b.poll()
+        self.assertEqual((b.state(), b.token), ("ok", "RT-SECRET-2"))
+        self.assertIsNone(self.store.data["pending"])
+        self.assertEqual(self.ge_requests(), n)
+        self.assertEqual(self.pushes, [])
+
     async def test_pending_marker_without_the_write_is_signed_out_once(self):
         a = await self.mfa_ready()
         await self.tap(a, "mfa_send")

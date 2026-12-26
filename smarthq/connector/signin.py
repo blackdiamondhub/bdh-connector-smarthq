@@ -221,7 +221,8 @@ class Account:
         self.started = False                # the first credential read succeeded
         self.retry_auto = False             # the last automatic sign-in failed transiently: retry when due
         self.retry_reason, self.retry_allow = None, None   # the deferred automatic sign-in's reason and states
-        self.retry_resume = None            # "resume": a session-record read failed; read it again
+        self.retry_resume = None            # "resume" or ("resume", reason): read the session record again
+        #                                     (a failed read, or a write fence still open: review r14 item 1)
         self.signin_unsaved = None          # (token, cred_rev, cred_gen): an automatic sign-in's unsaved token
         self.session_access = None          # (refresh, access, expiry) from GE's last grant: memory only
         self.unsaved = None                 # a rotated refresh token whose vault write hasn't landed
@@ -558,6 +559,9 @@ class Account:
         token = self._token_from(rec)
         rev = rec.rev or 0
         if token and ((rev == marker["rev"] and self._fp_matches(rec.value, marker["fp"])) or rev > marker["rev"]):
+            if self._newer_may_land(started, rev):
+                log.info("a newer token write may still land: the vault is asked again after the write fence")
+                return "unknown", None, 0
             return "ok", token, rev
         if self._fenced(started):
             log.info("a token write may still land: the vault is asked again after the write fence")
@@ -569,11 +573,33 @@ class Account:
         than WRITE_FENCE_S before it may still commit after it (review r13 item 1)."""
         return started < (self.acct.get("write_fence") or 0)
 
-    def _fence_write(self):
-        """Before a token write leaves: its latest possible commit, on disk first (a restart keeps it)."""
-        until = self.wall() + WRITE_FENCE_S
-        if until > (self.acct.get("write_fence") or 0):
-            self._set(write_fence=until)
+    def _fence_write(self, rev):
+        """Before a token write leaves: its latest possible commit and the revision it writes, on disk first (a
+        restart keeps both). The fenced revision is the highest one sent while the fence lasts (review r14 item 1)."""
+        now = self.wall()
+        until = now + WRITE_FENCE_S
+        live = (self.acct.get("write_fence") or 0) > now
+        top = max(rev, self.acct.get("write_fence_rev") or 0) if live else rev
+        if until > (self.acct.get("write_fence") or 0) or top != self.acct.get("write_fence_rev"):
+            self._set(write_fence=until, write_fence_rev=top)
+
+    def _newer_may_land(self, started, rev):
+        """A token write of a revision above ``rev`` may still commit after a vault read (or a decision) that
+        started at ``started`` (wall): a token at ``rev`` isn't final yet and nothing may act as if it were
+        (review r14 item 1)."""
+        if not self._fenced(started):
+            return False
+        return self._unconfirmed_rev() > (rev or 0)
+
+    def _unconfirmed_rev(self):
+        """The highest token revision sent to the vault whose outcome this account hasn't seen yet, else 0: a
+        write whose reply was lost and which no vault read after its fence has settled (review r14 item 1)."""
+        top = self.acct.get("write_fence_rev") or 0
+        return top if top > self._settled_rev() else 0
+
+    def _settled_rev(self):
+        """The newest token revision this account knows the fate of: saved (rev) or refused by GE (dead_rev)."""
+        return max(self.acct.get("rev") or 0, self.acct.get("dead_rev") or 0)
 
     async def _recover(self):
         """The pending marker against the vault: "ok", "failed", "deferred" or "dropped" (another account's)."""
@@ -637,8 +663,9 @@ class Account:
             await self._retry_signin_save()
             return
         if self.retry_resume is not None and self.token is None and self.cred_mac:
-            self.retry_resume = None
-            await self._resume_or_gate(reason=self.acct.get("mfa_reason") or "first")
+            held, self.retry_resume = self.retry_resume, None
+            reason = held[1] if isinstance(held, tuple) else self.acct.get("mfa_reason") or "first"
+            await self._resume_or_gate(reason=reason)
             return
         if not self.retry_auto or self.token is not None or self.attempt is not None or not self.cred_mac:
             return
@@ -763,20 +790,31 @@ class Account:
             # The hub was busy: no password sign-in on a failed read (the token may be there); the next
             # poll reads it again (review round 2, item 5).
             log.info("session record read failed: %s", type(exc).__name__)
-            self.retry_resume = "resume"
+            self.retry_resume = ("resume", reason)
             return
         if not self._record_current(rec):
             # The vault's credentials moved after these were applied (review r10 item 1): no token from it and no
             # sign-in; the next poll applies the new credentials first.
             log.info("session record from other credentials: waiting for the next poll")
-            self.retry_resume = "resume"
+            self.retry_resume = ("resume", reason)
             return
         token = self._token_from(rec)
         if not token and self._fenced(started):
             # A token write sent before this read may still land (review r13): no password sign-in yet.
             log.info("no saved token yet, but a write may still land: checking again after the write fence")
-            self.retry_resume = "resume"
+            self.retry_resume = ("resume", reason)
             return
+        if token and self._newer_may_land(started, rec.rev):
+            # An older token while a newer one's write may still land (review r14 item 1: a rotation whose
+            # save was unresolved when the process died). GE has likely retired it, so it isn't used: no grant
+            # and no password sign-in; the next poll reads again.
+            log.info("saved token is older than a write that may still land: checking again after the write fence")
+            self.retry_resume = ("resume", reason)
+            return
+        if self._unconfirmed_rev() and not self._fenced(started):
+            # A read made after the fence of every write sent: what it shows is final. A write it doesn't show
+            # never landed, so it no longer holds back a password sign-in (review r14 item 1).
+            self._set(write_fence_rev=0)
         if token:
             self.token = token
             if self.state() != "ok":
@@ -806,7 +844,8 @@ class Account:
             return
         token = self._token_from(rec)
         lost_rev = self.acct.get("lost_rev")
-        if token and isinstance(lost_rev, int) and (rec.rev or 0) > lost_rev:
+        if token and isinstance(lost_rev, int) and (rec.rev or 0) > lost_rev \
+                and not self._newer_may_land(started, rec.rev):
             log.info("the token was saved before the restart: laundry alerts resume")
             self.token = token
             self._enter("ok", extra={"rev": rec.rev, "lost_rev": None})   # one write (review r6 item 1)
@@ -1037,7 +1076,7 @@ class Account:
         value = json.dumps({"cred_mac": self.cred_mac, "refresh_token": token, "saved_at": int(self.wall())})
         self._last_write_unknown = False
         for _ in range(attempts):
-            self._fence_write()
+            self._fence_write(rev)
             try:
                 res = await self._vcall(self.vault.write, self.record_name, value, rev, cred_rev)
             except _vault.Unsupported:
@@ -1063,6 +1102,10 @@ class Account:
         busy = self._hold("busy")
         if busy:
             return "busy", busy
+        if self._newer_may_land(now, self._settled_rev()):
+            # A token write newer than any token known dead or saved may still land (review r14 item 1):
+            # no password sign-in, automatic or tapped, until its fence has passed.
+            return "busy", self.acct.get("write_fence")
         times = sorted(t for t in self.store.data["limits"]["passwords"] if now - t < DAY)
         if len(times) >= PASSWORDS_DAY:
             return "daily_limit", times[0] + DAY
@@ -1085,6 +1128,14 @@ class Account:
             return   # never a password sign-in while a saved token may be waiting (review r11 item 3)
         state = self.state()
         if state in NO_AUTO and (allow_from is None or state not in allow_from):
+            return
+        if allow_from is None and self._unconfirmed_rev():
+            # GE refused a token (or none was found) while a newer token's write is unsettled (review r14 item 1):
+            # the vault is read again, after that write's fence, before any password sign-in.
+            log.info("a newer token write may have landed: reading the vault again before any sign-in")
+            self.retry_resume = ("resume", reason)
+            if self.state() == "ok":
+                self._enter("starting")
             return
         if self.signin_unsaved is not None:
             # GE already gave a token that only failed to save: save it, never sign in again for it.
