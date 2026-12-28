@@ -319,6 +319,91 @@ class GapEvidenceInOrder(Base):
         await self.snapshot("02", 302)
         self.assertEqual(self.done, [])
 
+    async def test_finish_and_off_at_the_same_time_cannot_be_ordered(self):
+        # GE times are whole seconds: a buffered Finished and a snapshot Off in the same second.
+        for snap_state in ("00", "02"):
+            with self.subTest(snap_state=snap_state):
+                await self.make()
+                await self.armed_run()
+                await self.close("refresh", 300)
+                await self.reopen(300.5)
+                await self.buffered("04", 301)
+                await self.snapshot(snap_state, 302, "12/21/2026 21:05:01")
+                await self.at(600)
+                self.assertEqual(self.done, [])
+
+    async def test_a_stop_at_the_same_time_as_another_change_is_not_skipped(self):
+        # paused and off share a second: the stop must not be passed over as "already known".
+        await self.make()
+        await self.armed_run()
+        await self.close("refresh", 300)
+        await self.reopen(300.5)
+        await self.buffered("03", 301)
+        await self.buffered("00", 301.5)
+        await self.snapshot("02", 302)          # 21:00:00: older than both
+        await self.delta("02", 320)
+        await self.delta("04", 340)             # a 20 s run: never armed
+        await self.at(600)
+        self.assertEqual(self.done, [])
+
+    async def test_same_state_twice_at_one_time_is_fine(self):
+        await self.make()
+        await self.armed_run()
+        await self.close("refresh", 300)
+        await self.reopen(300.5)
+        await self.buffered("04", 301)
+        await self.snapshot("04", 302, "12/21/2026 21:05:01")
+        self.assertEqual(len(self.done), 1, self.done)
+
+    async def test_a_newer_running_time_carries_on_and_is_logged(self):
+        await self.make()
+        await self.armed_run()
+        await self.close("refresh", 300)
+        with self.assertLogs("smarthq.connector.engine", "INFO") as logs:
+            await self.reopen(301, "02", snap_time="12/21/2026 21:05:00")
+        self.assertTrue(any("newer GE time" in r for r in logs.output), logs.output)
+        await self.delta("04", 330)
+        self.assertEqual(len(self.done), 1)
+
+
+class ResumedRunFence(Base):
+    """After a snapshot resumes a held run, a delayed live state change older than what is already known
+    for the run is ignored before it touches the run; a later real finish still alerts once."""
+
+    async def stale_then_real(self, snap_time, stale_sec):
+        await self.make()
+        await self.armed_run(start=10)
+        await self.close("refresh", 300)
+        await self.reopen(301, "02", snap_time=snap_time)
+        self.clock.t = 302
+        await self.w.handle(("delta", self.conn, MAC, d.STATE, "04", t_iso(stale_sec)))
+        self.assertEqual(self.done, [], "a finish older than the run's known state")
+        self.assertIn(SER, self.w.engine.candidates, "the run is not used up")
+        await self.delta("04", 400)
+        await self.delta("04", 401)
+        await self.delta("00", 700)
+        self.assertEqual(len(self.done), 1, self.done)
+        self.assertEqual(self.done[0][1]["erd_time"], t_iso(400))
+
+    async def test_a_stale_finish_after_a_resume_is_ignored(self):
+        for snap_time, stale in (("12/21/2026 21:05:00", 290),     # older than the snapshot's running
+                                 ("12/21/2026 21:00:00", 5)):      # older than the run's start
+            with self.subTest(snap_time=snap_time, stale=stale):
+                await self.stale_then_real(snap_time, stale)
+
+    async def test_a_finish_older_than_a_newer_live_reading_is_ignored(self):
+        await self.make()
+        await self.armed_run(start=10, until=200)
+        await self.at(250)
+        await self.w.handle(("delta", self.conn, MAC, d.REMAINING, "003C", t_iso(250)))
+        await self.close("refresh", 300)
+        await self.reopen(301, "02")
+        self.clock.t = 302
+        await self.w.handle(("delta", self.conn, MAC, d.STATE, "04", t_iso(240)))
+        self.assertEqual(self.done, [])
+        await self.delta("04", 400)
+        self.assertEqual(len(self.done), 1)
+
 
 class CredentialsChangeWhileHeld(Base):
     async def test_new_token_while_held_clears(self):

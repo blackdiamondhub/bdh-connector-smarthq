@@ -10,6 +10,7 @@ the run sends an armed run's one finish; a stop, a new cycle, an older finish, o
 No snapshot within HOLD_S: cleared, logged as ``gap_cleared_armed`` (§4.3 fails closed past that).
 """
 import datetime
+import itertools
 import logging
 import secrets
 import time
@@ -57,6 +58,7 @@ class Candidate:
     vendor_at: float | None = None    # GE's newest time on anything seen for this run
     held_state: str = ""              # the state when the gap began
     cycle: object = None              # the cycle ERD when the gap began
+    resumed: bool = False             # carried across a gap: live state changes must be newer than what is known
 
 
 @dataclass
@@ -295,9 +297,18 @@ class Engine:
             self._clear(serial, "order unknown after the gap")
             return
         last = c.held_state
-        for state, at in sorted(seen, key=lambda s: s[1]):
-            if at <= c.state_at:
+        for at, group in itertools.groupby(sorted(seen, key=lambda s: s[1]), key=lambda s: s[1]):
+            if at < c.state_at:
                 continue                       # known before the gap
+            states = {s for s, _ in group}
+            if at == c.state_at:
+                states.add(last)               # what we already knew at that time
+            if len(states) > 1:                # GE gave two states one time: no order, no proof
+                self._clear(serial, "states %s at the same time in the gap" % "/".join(sorted(states)))
+                return
+            state = states.pop()
+            if at == c.state_at:
+                continue                       # a repeat of what we knew
             if state == "finished" and last in ("running", "paused"):
                 self.candidates.pop(serial, None)
                 floor = max(t for t in (c.state_at, c.vendor_at, c.started_at if c.start_known else None)
@@ -310,8 +321,14 @@ class Engine:
                 else:
                     log.info("finished before the run armed (%.1f s): nothing sent", c.run_clock)
                 return
-            if state == last or {last, state} == {"running", "paused"}:
-                last, c.state_at = state, at   # same run; an unseen stop and restart lands here (plan §4.3)
+            if state == last:
+                # A newer time on the same state: an unseen change (pause/resume, or stop and restart) or
+                # GE re-stamping. Carried on (plan §4.3 residual risk); logged so the soak can count it.
+                log.info("%s again with a newer GE time after the gap: carrying on", state)
+                c.state_at = at
+                continue
+            if {last, state} == {"running", "paused"}:
+                last, c.state_at = state, at
                 continue
             self._clear(serial, "%s → %s in the gap" % (last or "?", state))
             return
@@ -322,7 +339,22 @@ class Engine:
             self._clear(serial, "cycle changed in the gap")
             return
         c.running_since = self.clock() if m.state == "running" else None
+        c.resumed = True
         log.info("candidate resumed after the gap%s", " (armed)" if c.armed else "")
+
+    def _stale(self, c, new, at, known):
+        """A live state change for a run resumed after a gap that GE timed before what is already known for
+        the run (a delayed delta): no proof of anything, so it is ignored before it changes the state or
+        uses the run up. Same time as the known state but a different state: no order, also ignored."""
+        if not c.resumed:
+            return False
+        if at is None:
+            return True
+        floor = max((t for t in (c.vendor_at, c.started_at if c.start_known else None) if t is not None),
+                    default=None)
+        if floor is not None and at < floor:
+            return True
+        return c.state_at is not None and (at < c.state_at or (at == c.state_at and new != known))
 
     def on_delta(self, conn, mac, erd, value, erd_time):
         out = []
@@ -338,9 +370,12 @@ class Engine:
                 self._reask(m, out)
             return out
         now = self.clock()
-        m.values[erd], m.times[erd], m.last_change = value, at, now
         serial = m.serial
         c = self.candidates.get(serial)
+        if erd == d.STATE and c is not None and self._stale(c, d.state(value), at, m.state):
+            log.info("state %s timed before what the resumed run already knows: ignored", d.state(value))
+            return out
+        m.values[erd], m.times[erd], m.last_change = value, at, now
         if erd == d.STATE:
             prev, new = m.state, d.state(value)
             m.state = new
