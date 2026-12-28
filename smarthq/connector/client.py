@@ -164,6 +164,7 @@ class ReadOnlyClient(GeWebsocketClient):
         self.ws_authority = ws_authority
         self.known_macs = set()
         self.conn = None
+        self._gap_why = None                # why the socket is being closed on purpose ("refresh", "recycle")
         self.refused = []
 
     # -- no password sign-in, ever ---------------------------------------------------------------
@@ -273,6 +274,7 @@ class ReadOnlyClient(GeWebsocketClient):
             log.info("proactive refresh failed (%s); next try in %ds", type(err).__name__, int(wait))
             return False
         self._reconnect_immediately = True
+        self._gap_why = "refresh"
         await self._close_socket(quiet=True)
         return True
 
@@ -308,6 +310,7 @@ class ReadOnlyClient(GeWebsocketClient):
     async def recycle(self):
         """Drop the socket and reconnect straight away (a gap, §4.3)."""
         self._reconnect_immediately = True
+        self._gap_why = "recycle"
         await self._close_socket(quiet=True)
 
     # -- the frame guard ---------------------------------------------------------------------------
@@ -368,7 +371,9 @@ class ReadOnlyClient(GeWebsocketClient):
                     raise
         finally:
             if self.conn is not None:
-                self.queue.put_nowait(("gap", self.conn))
+                why, self._gap_why = self._gap_why or "drop", None
+                log.info("websocket closed (%s)", why)   # every gap is logged, a refresh rotation too (#11)
+                self.queue.put_nowait(("gap", self.conn, why))
             self.conn = None
             await self._teardown_futures()
             await self._disconnect()

@@ -197,6 +197,7 @@ class KeepAliveTests(RefreshBase):
         self.assertEqual(len(self.grants()), 3)
         self.assertEqual(self.rotations, ["RT-SECRET-2", "RT-SECRET-2"][:len(self.rotations)])
         self.assertTrue(c._reconnect_immediately)
+        self.assertEqual(c._gap_why, "refresh", "the rotation's gap is tagged, so its runs are held (#11)")
         self.assertFalse(c.up, "rotated: the socket is recycled on the new token")
         self.assertIsNone(c._last_error)
         self.assertEqual(self.fake.count("/oauth2/g_authenticate"), 0)

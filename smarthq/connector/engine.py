@@ -2,7 +2,11 @@
 
 The worker feeds it the ordered queue from the websocket (lists, snapshots, deltas, connection changes)
 and the hub's bindings; it answers with actions for the worker to carry out. Candidate runs live only in
-memory, on purpose: a restart is a gap, and a gap clears every candidate (§4.3).
+memory, on purpose: a restart clears every candidate. A websocket gap (a drop, a recycle, and every proactive
+token refresh, which rotates the socket about once an hour) holds them instead (#11): the clock stops and the
+machine's first snapshot on the next connection decides. Still running or paused: the run carries on, armed
+or not. Finished: an armed run sends its one finish (it ended in the gap). Anything else clears it. No
+snapshot within HOLD_S: cleared, logged as ``gap_cleared_armed`` (§4.3 fails closed past that).
 """
 import datetime
 import logging
@@ -15,6 +19,7 @@ from . import decode as d
 log = logging.getLogger(__name__)
 
 ARM_S = 60.0
+HOLD_S = 120.0       # a websocket gap holds runs this long, until the machine's first snapshot after it (#11)
 BUFFER_MAX = 64
 SNAPSHOT_TIMEOUT_S = 15.0
 SOCKET_LIVE_S = 90.0
@@ -46,6 +51,7 @@ class Candidate:
     running_since: float | None = None
     armed: bool = False
     phases: list = field(default_factory=list)
+    held_at: float | None = None      # set while a websocket gap holds it: no clock, no deltas, snapshot decides
 
 
 @dataclass
@@ -150,13 +156,25 @@ class Engine:
         self.machines.clear()
 
     def connected(self, conn):
-        out = self.gap()
+        out = self.gap(hold=True)
         self.conn, self.last_frame = conn, self.clock()
         return out
 
-    def gap(self):
+    def gap(self, hold=False, why="gap"):
+        """The connection is gone. ``hold`` (a websocket drop or refresh rotation, #11): every run is kept,
+        its clock stopped, until the machine's first snapshot on the next connection settles it, or until
+        HOLD_S passes without one. Otherwise (the client stopped: new credentials or token) every run is
+        cleared, as is a held one."""
+        now = self.clock()
         for serial in list(self.candidates):
-            self._clear(serial, "gap")
+            c = self.candidates[serial]
+            if hold and (c.held_at is None or now - c.held_at <= HOLD_S):
+                if c.held_at is None:
+                    self._accrue(c, now)
+                    c.running_since, c.held_at = None, now
+                    log.info("candidate held across %s%s", why, " (armed)" if c.armed else "")
+            else:
+                self._clear(serial, "gap")
         for m in self.machines.values():
             m.snap_conn, m.pending, m.buffer, m.reask = None, None, [], False
         self.conn = None
@@ -238,6 +256,29 @@ class Engine:
         if not serial or m.kind is None:
             return out
         c = self.candidates.get(serial)
+        if c is not None and c.held_at is not None:
+            now = self.clock()
+            if now - c.held_at > HOLD_S:
+                self._clear(serial, "gap")
+                c = None
+            else:
+                # The first snapshot after a held gap (#11): the run carries on, or ended in the gap.
+                c.held_at = None
+                if m.state in ("running", "paused"):
+                    c.running_since = now if m.state == "running" else None
+                    log.info("candidate resumed after the gap%s", " (armed)" if c.armed else "")
+                elif m.state == "finished":
+                    self.candidates.pop(serial, None)
+                    if c.armed:
+                        log.info("finish seen in the snapshot after the gap")
+                        st = m.times.get(d.STATE)
+                        out.append(self._finish_action(serial, c, st if st is not None else self.wall(), ""))
+                    else:
+                        log.info("finished before the run armed (%.1f s): nothing sent", c.run_clock)
+                else:
+                    self._clear(serial, "snapshot shows " + m.state)
+                out.append(("report", serial))
+                return out
         if m.state in ("running", "paused"):
             if c is None and serial in self.bindings:
                 self.candidates[serial] = Candidate(self.new_id(), self.bindings[serial], None, False,
@@ -283,12 +324,7 @@ class Engine:
             elif new == "finished" and prev in ("running", "paused") and c is not None:
                 self.candidates.pop(serial, None)
                 if c.armed:
-                    fin = at if at is not None else self.wall()
-                    self.last_finished[serial] = fin
-                    out.append(("finish", {"serial": serial, "gen": c.gen, "candidate_id": c.id,
-                                           "started_at": c.started_at if c.start_known else None,
-                                           "finished_at": fin, "erd_time": erd_time or "", "cycle": None,
-                                           "phases": list(c.phases)}))
+                    out.append(self._finish_action(serial, c, at if at is not None else self.wall(), erd_time))
                 else:
                     log.info("finished before the run armed (%.1f s): nothing sent", c.run_clock)
             elif new not in ("running", "paused") and c is not None:
@@ -299,6 +335,13 @@ class Engine:
         if serial:
             out.append(("report", serial))
         return out
+
+    def _finish_action(self, serial, c, fin, erd_time):
+        self.last_finished[serial] = fin
+        return ("finish", {"serial": serial, "gen": c.gen, "candidate_id": c.id,
+                           "started_at": c.started_at if c.start_known else None,
+                           "finished_at": fin, "erd_time": erd_time or "", "cycle": None,
+                           "phases": list(c.phases)})
 
     def _fault_state(self, m, out, live, prev=None, at=None):
         code = d.fault_code(m.values.get(d.STATE))
@@ -320,7 +363,11 @@ class Engine:
     def tick(self):
         """Every few seconds: run clocks, snapshot deadlines and silent running machines."""
         out, now = [], self.clock()
-        for c in self.candidates.values():
+        for serial, c in list(self.candidates.items()):
+            if c.held_at is not None:
+                if now - c.held_at > HOLD_S:
+                    self._clear(serial, "gap")   # no snapshot in time: fail closed (gap_cleared_armed)
+                continue
             self._accrue(c, now)
         for m in self.machines.values():
             if m.pending is not None and m.pending[0] == self.conn and now - m.pending[2] > SNAPSHOT_TIMEOUT_S:
