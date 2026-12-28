@@ -4,9 +4,10 @@ The worker feeds it the ordered queue from the websocket (lists, snapshots, delt
 and the hub's bindings; it answers with actions for the worker to carry out. Candidate runs live only in
 memory, on purpose: a restart clears every candidate. A websocket gap (a drop, a recycle, and every proactive
 token refresh, which rotates the socket about once an hour) holds them instead (#11): the clock stops and the
-machine's first snapshot on the next connection decides. Still running or paused: the run carries on, armed
-or not. Finished: an armed run sends its one finish (it ended in the gap). Anything else clears it. No
-snapshot within HOLD_S: cleared, logged as ``gap_cleared_armed`` (§4.3 fails closed past that).
+machine's first snapshot on the next connection, with the deltas buffered before it, decides. That evidence
+is taken in GE's time order: running ↔ paused carries the run on; a finish GE timed after everything seen for
+the run sends an armed run's one finish; a stop, a new cycle, an older finish, or a missing time clears it.
+No snapshot within HOLD_S: cleared, logged as ``gap_cleared_armed`` (§4.3 fails closed past that).
 """
 import datetime
 import logging
@@ -52,6 +53,10 @@ class Candidate:
     armed: bool = False
     phases: list = field(default_factory=list)
     held_at: float | None = None      # set while a websocket gap holds it: no clock, no deltas, snapshot decides
+    state_at: float | None = None     # GE's time of the last state change seen for this run
+    vendor_at: float | None = None    # GE's newest time on anything seen for this run
+    held_state: str = ""              # the state when the gap began
+    cycle: object = None              # the cycle ERD when the gap began
 
 
 @dataclass
@@ -172,6 +177,9 @@ class Engine:
                 if c.held_at is None:
                     self._accrue(c, now)
                     c.running_since, c.held_at = None, now
+                    m = self.by_serial(serial)
+                    c.held_state = m.state if m is not None else ""
+                    c.cycle = m.values.get(d.CYCLE) if m is not None else None
                     log.info("candidate held across %s%s", why, " (armed)" if c.armed else "")
             else:
                 self._clear(serial, "gap")
@@ -244,11 +252,12 @@ class Engine:
             self._ask(m, out)
             return out
         m.serial, m.kind = serial, d.kind(values.get(d.TYPE)) or m.kind
-        m.values, m.times = values, times
+        m.values, m.times = dict(values), dict(times)   # the merge below must not touch the snapshot's own
         m.state = d.state(values.get(d.STATE))
         m.snap_conn, m.last_change, m.gave_up = conn, self.clock(), ""
-        for erd, value, at in m.buffer:  # deltas that arrived before it: display only
-            if at is not None and times.get(erd) is not None and at > times[erd]:
+        buffered = m.buffer
+        for erd, value, at in buffered:  # deltas that arrived before it: display only
+            if at is not None and m.times.get(erd) is not None and at > m.times[erd]:
                 m.values[erd], m.times[erd] = value, at
         m.buffer = []
         m.state = d.state(m.values.get(d.STATE))
@@ -257,36 +266,63 @@ class Engine:
             return out
         c = self.candidates.get(serial)
         if c is not None and c.held_at is not None:
-            now = self.clock()
-            if now - c.held_at > HOLD_S:
+            if self.clock() - c.held_at > HOLD_S:
                 self._clear(serial, "gap")
-                c = None
             else:
-                # The first snapshot after a held gap (#11): the run carries on, or ended in the gap.
-                c.held_at = None
-                if m.state in ("running", "paused"):
-                    c.running_since = now if m.state == "running" else None
-                    log.info("candidate resumed after the gap%s", " (armed)" if c.armed else "")
-                elif m.state == "finished":
-                    self.candidates.pop(serial, None)
-                    if c.armed:
-                        log.info("finish seen in the snapshot after the gap")
-                        st = m.times.get(d.STATE)
-                        out.append(self._finish_action(serial, c, st if st is not None else self.wall(), ""))
-                    else:
-                        log.info("finished before the run armed (%.1f s): nothing sent", c.run_clock)
-                else:
-                    self._clear(serial, "snapshot shows " + m.state)
-                out.append(("report", serial))
-                return out
+                self._settle_held(serial, m, c, values, times, buffered, out)
+            c = self.candidates.get(serial)
         if m.state in ("running", "paused"):
             if c is None and serial in self.bindings:
+                vend = [t for t in times.values() if t is not None]
                 self.candidates[serial] = Candidate(self.new_id(), self.bindings[serial], None, False,
-                                                    running_since=self.clock() if m.state == "running" else None)
+                                                    running_since=self.clock() if m.state == "running" else None,
+                                                    state_at=times.get(d.STATE), vendor_at=max(vend, default=None))
         elif c is not None:
             self._clear(serial, "snapshot shows " + m.state)
         out.append(("report", serial))
         return out
+
+    def _settle_held(self, serial, m, c, values, times, buffered, out):
+        """The first snapshot after a held gap (#11), with the deltas buffered before it, in GE's time order.
+        Only a state change GE timed after the last one this run saw counts. The run carries on through
+        running ↔ paused. A finish ends it: one alert if it was armed and the finish is timed after everything
+        seen for the run. Anything else (a stop, an unseen change such as off → running, a new cycle, or an
+        order that can't be told because a time is missing) clears it with no alert."""
+        c.held_at = None
+        seen = [(d.state(v), at) for erd, v, at in buffered if erd == d.STATE]
+        seen.append((d.state(values.get(d.STATE)), times.get(d.STATE)))
+        if c.state_at is None or any(at is None for _, at in seen):
+            self._clear(serial, "order unknown after the gap")
+            return
+        last = c.held_state
+        for state, at in sorted(seen, key=lambda s: s[1]):
+            if at <= c.state_at:
+                continue                       # known before the gap
+            if state == "finished" and last in ("running", "paused"):
+                self.candidates.pop(serial, None)
+                floor = max(t for t in (c.state_at, c.vendor_at, c.started_at if c.start_known else None)
+                            if t is not None)
+                if at < floor:
+                    log.info("finish after the gap is older than the run: nothing sent")
+                elif c.armed:
+                    log.info("finish seen after the gap")
+                    out.append(self._finish_action(serial, c, at, ""))
+                else:
+                    log.info("finished before the run armed (%.1f s): nothing sent", c.run_clock)
+                return
+            if state == last or {last, state} == {"running", "paused"}:
+                last, c.state_at = state, at   # same run; an unseen stop and restart lands here (plan §4.3)
+                continue
+            self._clear(serial, "%s → %s in the gap" % (last or "?", state))
+            return
+        if m.state not in ("running", "paused") or m.state != last:
+            self._clear(serial, "snapshot shows " + m.state)
+            return
+        if c.cycle is not None and m.values.get(d.CYCLE) != c.cycle:
+            self._clear(serial, "cycle changed in the gap")
+            return
+        c.running_since = self.clock() if m.state == "running" else None
+        log.info("candidate resumed after the gap%s", " (armed)" if c.armed else "")
 
     def on_delta(self, conn, mac, erd, value, erd_time):
         out = []
@@ -332,6 +368,11 @@ class Engine:
             self._fault_state(m, out, live=True, prev=prev, at=at)
         elif erd == d.SUB_CYCLE and c is not None and d.num(value):
             c.phases.append(d.phase(value))
+        c = self.candidates.get(serial)
+        if c is not None and at is not None:   # what GE has told this run, to order a gap's evidence against
+            c.vendor_at = at if c.vendor_at is None else max(c.vendor_at, at)
+        if c is not None and erd == d.STATE:
+            c.state_at = at
         if serial:
             out.append(("report", serial))
         return out

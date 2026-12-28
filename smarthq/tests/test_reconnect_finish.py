@@ -222,6 +222,133 @@ class NoFinishNoAlert(Base):
         self.assertEqual(self.done, [])
 
 
+class GapEvidenceInOrder(Base):
+    """What the first snapshot after a gap, and the deltas buffered before it, may prove. They are taken in
+    GE's time order: a stop or a new run seen in the gap ends the held run with no alert, and a finish only
+    counts when GE timed it after everything already seen for the run. When the order can't be told, no
+    alert (receipt time is not proof)."""
+
+    async def buffered(self, value, t, erd=d.STATE):
+        self.clock.t = t
+        await self.w.handle(("delta", self.conn, MAC, erd, value, t_iso(t)))
+
+    async def test_buffered_off_then_running_is_a_new_run(self):
+        # The reviewer's sequence: off → running buffered, the snapshot says running, a short run then ends.
+        for snap_time in ("12/21/2026 21:00:00", "12/21/2026 21:05:02"):
+            with self.subTest(snap_time=snap_time):
+                await self.make()
+                await self.armed_run()
+                await self.close("refresh", 300)
+                await self.reopen(300.5)
+                await self.buffered("00", 301)
+                await self.buffered("02", 302)
+                await self.snapshot("02", 302.5, snap_time)
+                await self.delta("04", 330)           # 28 s: never armed
+                await self.at(600)
+                self.assertEqual(self.done, [])
+
+    async def test_off_in_the_snapshot_then_running_buffered_after_it(self):
+        await self.make()
+        await self.armed_run()
+        await self.close("refresh", 300)
+        await self.reopen(300.5)
+        await self.buffered("02", 303)
+        await self.snapshot("00", 303.5, "12/21/2026 21:05:01")
+        await self.delta("04", 330)
+        self.assertEqual(self.done, [])
+
+    async def test_pause_and_resume_in_the_gap_keep_the_run(self):
+        await self.make()
+        await self.armed_run()
+        await self.close("refresh", 300)
+        await self.reopen(300.5)
+        await self.buffered("03", 301)
+        await self.buffered("02", 305)
+        await self.snapshot("02", 306, "12/21/2026 21:05:05")
+        await self.delta("04", 330)
+        self.assertEqual(len(self.done), 1, self.done)
+
+    async def test_a_new_cycle_in_the_gap_is_a_new_run(self):
+        await self.make()
+        await self.delta("02", 10)
+        await self.w.handle(("delta", self.conn, MAC, d.CYCLE, "01", t_iso(10)))
+        await self.at(200)
+        await self.close("refresh", 300)
+        await self.reopen(300.5)
+        await self.w.handle(("snapshot", self.conn, MAC,
+                             snap("02", serial=SER) + [{"erd": d.CYCLE, "value": "02",
+                                                        "time": "12/21/2026 21:05:00"}]))
+        await self.delta("04", 330)
+        self.assertEqual(self.done, [])
+
+    async def test_a_finish_older_than_the_run_is_not_its_finish(self):
+        await self.make()
+        await self.armed_run(start=10)                       # GE started it at 21:00:10
+        await self.close("refresh", 300)
+        await self.reopen(301, "04", snap_time="12/21/2026 21:00:05")
+        self.assertEqual(self.done, [])
+
+    async def test_a_finish_older_than_newer_vendor_state_is_not_its_finish(self):
+        for erd, values in ((d.REMAINING, ("003C",)), (d.STATE, ("03", "02"))):
+            with self.subTest(erd=erd):
+                await self.make()
+                await self.armed_run(start=10, until=200)
+                for i, v in enumerate(values):              # GE tells us about the run at 21:04:10+
+                    await self.at(250 + i)
+                    await self.w.handle(("delta", self.conn, MAC, erd, v, t_iso(250 + i)))
+                await self.close("refresh", 300)
+                await self.reopen(301, "04", snap_time="12/21/2026 21:04:05")
+                self.assertEqual(self.done, [])
+
+    async def test_no_time_no_alert(self):
+        for bad in ("", "not a time"):
+            with self.subTest(bad=bad):
+                await self.make()
+                await self.armed_run()
+                await self.close("refresh", 300)
+                await self.reopen(301, "04", snap_time=bad)
+                self.assertEqual(self.done, [])
+
+    async def test_a_buffered_finish_with_no_time_is_not_proof(self):
+        await self.make()
+        await self.armed_run()
+        await self.close("refresh", 300)
+        await self.reopen(300.5)
+        self.clock.t = 301
+        await self.w.handle(("delta", self.conn, MAC, d.STATE, "04", None))
+        await self.snapshot("02", 302)
+        self.assertEqual(self.done, [])
+
+
+class CredentialsChangeWhileHeld(Base):
+    async def test_new_token_while_held_clears(self):
+        await self.make()
+
+        async def no_client(token):
+            return None
+        self.w._run_client = no_client
+        await self.armed_run()
+        await self.close("refresh", 300)
+        self.assertIsNotNone(self.w.engine.candidates[SER].held_at)
+        await self.w._on_token("another")                     # new credentials or token: _stop_client
+        self.assertNotIn(SER, self.w.engine.candidates)
+        await self.reopen(301, "04", snap_time="12/21/2026 21:05:01")
+        await self.at(600)
+        self.assertEqual(self.done, [])
+
+    async def test_another_account_while_held_clears(self):
+        await self.make()
+        await self.armed_run()
+        await self.close("refresh", 300)
+        self.conn += 1
+        self.clock.t = 301
+        await self.w.handle(("conn", self.conn, "b" * 64))
+        self.assertNotIn(SER, self.w.engine.candidates)
+        await self.w.handle(("list", self.conn, [item(MAC, "BDL Left")]))
+        await self.snapshot("04", 302, "12/21/2026 21:05:01")
+        self.assertEqual(self.done, [])
+
+
 class ClientTagsItsGaps(unittest.IsolatedAsyncioTestCase):
     """The client says why it closed the socket, and every close puts one tagged gap on the queue."""
 
