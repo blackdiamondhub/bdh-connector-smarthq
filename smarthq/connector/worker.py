@@ -197,7 +197,8 @@ class Worker:
                     await session.close()
             if self.client_task is not me or self.stopping:
                 return
-            self.engine.gap()
+            # The same token reconnects after the backoff: runs are held (#11) unless GE refused it.
+            self.engine.gap(hold=not revoked, why="client restart")
             if revoked:
                 log.info("refresh token refused: signed out")
                 self.client, self.client_task = None, None
@@ -226,7 +227,7 @@ class Worker:
             if self.conn_account != self.inv_account and (e.machines or self.inv_account is not None):
                 self._forget_inventory()
         elif kind == "gap":
-            out = e.gap() if entry[1] == e.conn else []
+            out = e.gap(hold=True, why=entry[2] if len(entry) > 2 else "drop") if entry[1] == e.conn else []
         elif kind == "frame":
             e.frame(entry[1])
             out = []
