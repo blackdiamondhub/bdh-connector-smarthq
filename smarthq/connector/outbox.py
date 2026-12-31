@@ -23,7 +23,6 @@ PHONE_STEPS = (0, 15, 60, 120)        # then every 5 min
 PHONE_EVERY_S = 300
 PHONE_EXPIRE_S = 1800
 PHONE_MAX = 9
-SPOKEN_WAIT_S = 60                    # a spoken "done" waits so a second finish can join
 SPOKEN_RETRY = (15, 60)
 SPOKEN_EXPIRE_S, SPOKEN_EXPIRE_BATCH_S = 180, 300
 POPUP_LATE_S = 1800
@@ -243,17 +242,17 @@ class Outbox:
         if event["type"] == "done":
             ident = f"{event['serial']}:{event['candidate_id']}"
             phone_key, spoken_key, popup_key = f"done:{ident}", f"spoken:done:{ident}", f"popup:done:{ident}"
-            spoken_at = event["created_at"] + SPOKEN_WAIT_S
         else:
             ident = f"{event['serial']}:{event['fault_id']}"
             phone_key, spoken_key = f"fault:{ident}", f"spoken:fault:{ident}"
             popup_key = f"popup:fault:{ident}"
-            spoken_at = event["created_at"]
+        # Every delivery is due at once: the pop-up goes now and the announcement on the outbox's next tick
+        # (worker.OUTBOX_S), so it is heard while the pop-up is still up. Nothing waits for a second finish.
         items = []
         if event["type"] in self.phones():
             items.append(dict(base, key=phone_key, delivery="phone", next_at=event["created_at"]))
         if self.speech_on():
-            items.append(dict(base, key=spoken_key, delivery="spoken", next_at=spoken_at))
+            items.append(dict(base, key=spoken_key, delivery="spoken", next_at=event["created_at"]))
         if event["popup"] and self.screens_on():
             items.append(dict(base, key=popup_key, delivery="popup", next_at=event["created_at"]))
 
@@ -538,18 +537,10 @@ class Outbox:
         return texts.signin_title(item["reason"]), texts.signin_body(item["reason"], item.get("retry_at"), self.wall())
 
     def _spoken(self, due, refs, now):
-        pending = [i for i in self.store.data["outbox"] if i["state"] == "pending" and i["delivery"] == "spoken"]
-        batches = []
-        done_due = [i for i in due if i["type"] == "done"]
-        if done_due:
-            first = min(done_due, key=lambda i: i["created_at"])
-            batch = [i for i in pending if i["type"] == "done"
-                     and i["created_at"] <= first["created_at"] + SPOKEN_WAIT_S
-                     and (i in done_due or i["next_at"] > now)]
-            batches.append(batch)
-        for i in due:
-            if i["type"] == "fault":
-                batches.append([i])
+        """Finishes due in the same tick are said in one announcement (nothing waits for another); each
+        fault is said on its own."""
+        done = [i for i in due if i["type"] == "done"]
+        batches = ([done] if done else []) + [[i] for i in due if i["type"] == "fault"]
         for batch in batches:
             self._speak(batch, refs, now)
 
@@ -631,7 +622,7 @@ class Outbox:
 
     def _prune(self, now):
         stale = [i["key"] for i in self.store.data["outbox"] if i["state"] == "spent"
-                 and now - i["created_at"] > SPOKEN_EXPIRE_BATCH_S + SPOKEN_WAIT_S]
+                 and now - i["created_at"] > SPOKEN_EXPIRE_BATCH_S]
         if stale:
             self._remove(stale)
 

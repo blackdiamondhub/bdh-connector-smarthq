@@ -335,20 +335,54 @@ class FenceTests(Base):
 
 
 class SpokenTests(Base):
-    def test_waits_and_coalesces(self):
+    def test_announced_with_the_popup(self):
+        """#14: the spoken "done" is due when the pop-up is shown and goes out on the next outbox tick, well
+        inside the pop-up's time on screen; it never waits for a second finish."""
+        from smarthq.connector import worker
+        self.hub.settings["phone_alerts"] = []
+        start = self.clock.t
+        self.finish()
+        self.assertEqual(len(self.hub.popups), 1, "the pop-up is shown when the finish is saved")
+        (row,) = self.store.data["outbox"]
+        self.assertEqual((row["delivery"], row["next_at"]), ("spoken", start), "due at the finish")
+        self.box.tick()                            # the next tick, same second
+        (text, _, _), = self.hub.spoken
+        self.assertEqual(text, "The laundry cycle on BDL Left has completed.")
+        self.assertEqual(self.store.data["outbox"], [])
+        self.assertLess(worker.OUTBOX_S, texts.POPUP_TTL_S, "spoken while the pop-up is still up")
+
+    def test_every_spoken_item_is_due_with_its_popup(self):
+        """The class of #14: no alert type's announcement is due later than its pop-up."""
+        items = self.finish() + self.box.fault({"serial": "SA000001N", "gen": 3, "fault_id": "f1",
+                                                "code": "drain_timeout", "at": self.clock.t})
+        due = {(i["type"], i["delivery"]): i["next_at"] for i in items}
+        for kind in ("done", "fault"):
+            self.assertEqual(due[(kind, "spoken")], due[(kind, "popup")], kind)
+
+    def test_finishes_due_together_are_said_once(self):
         self.hub.settings["phone_alerts"] = []
         self.finish()
-        self.clock.t += 20
         self.finish(serial="SA000002N", gen=1, cid="c2")
-        self.tick_until(self.clock.t + 39)
-        self.assertEqual(self.hub.spoken, [])
-        self.tick_until(self.clock.t + 50)
+        self.box.tick()
         (text, spk, vol), = self.hub.spoken
         self.assertEqual(text, "The laundry cycle on BDL Left has completed. "
                                "The laundry cycle on BDL Right has completed.")
         self.assertEqual((spk, vol), (("sonos:1",), 40))
         self.tick_until(self.clock.t + 200)
         self.assertEqual(len(self.hub.spoken), 1, "spoken at most once")
+
+    def test_a_later_finish_is_not_held_back_or_merged(self):
+        self.hub.settings["phone_alerts"] = []
+        self.finish()
+        self.box.tick()
+        self.clock.t += 20
+        self.finish(serial="SA000002N", gen=1, cid="c2")
+        self.box.tick()
+        self.assertEqual([t for t, _, _ in self.hub.spoken],
+                         ["The laundry cycle on BDL Left has completed.",
+                          "The laundry cycle on BDL Right has completed."])
+        self.tick_until(self.clock.t + 200)
+        self.assertEqual(len(self.hub.spoken), 2)
 
     def test_not_sent_is_retried_twice(self):
         self.hub.settings["phone_alerts"] = []
@@ -371,7 +405,7 @@ class SpokenTests(Base):
             seen.append([i["state"] for i in self.store.data["outbox"]])
             raise RuntimeError("lost reply")
         self.hub.announce = boom
-        self.tick_until(self.clock.t + 61)
+        self.tick_until(self.clock.t + 1)
         self.assertEqual(seen, [["spent"]])
         self.tick_until(self.clock.t + 400)
         self.assertEqual(len(seen), 1, "a reply we never got is not retried")
@@ -381,7 +415,7 @@ class SpokenTests(Base):
         for q in ((True, True), (None, False), (False, False)):
             self.hub.q = q
             self.finish(cid=str(q))
-            self.tick_until(self.clock.t + 61)
+            self.tick_until(self.clock.t + 1)
         self.assertEqual(self.hub.spoken, [])
         self.assertEqual(self.store.data["outbox"], [])
 
@@ -406,7 +440,7 @@ class SpokenTests(Base):
                 raise ob.NotSent()
             return orig(text, speakers, volume)
         self.hub.announce = first_plays_second_not_sent
-        self.tick_until(self.clock.t + 61)
+        self.tick_until(self.clock.t + 1)
         self.assertEqual(len(calls), 2, "the batch was split by the TTS limit")
         self.assertIn("BDL Left", self.hub.spoken[0][0])
         left = [i for i in self.store.data["outbox"] if i["serial"] == "SA000001N"]
